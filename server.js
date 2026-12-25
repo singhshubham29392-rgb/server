@@ -2604,9 +2604,18 @@ const platformCache = new Map();
 
 function platformDiscoverRow(item, mediaType, forceAnime = false) {
   const row = tmdbRowFromItem(item, mediaType);
-  if (forceAnime) {
+  const looksAnime =
+    forceAnime ||
+    row.category === 'anime' ||
+    (row.language === 'ja' && (row.genres || []).includes('Animation'));
+  if (looksAnime) {
+    // Platform anime plays from HelloAnime. The ha: id keeps the HelloAnime
+    // mapping when the title is opened and played.
     row.kind = 'cartoon';
     row.category = 'anime';
+    row.id = `ha:${mediaType}:${row.tmdbId}`;
+    row.source = 'helloanime.in';
+    row.page = helloAnimeEmbedForItem({ tmdbId: row.tmdbId, mediaType }, 1, 1);
   }
   return row;
 }
@@ -2711,12 +2720,30 @@ app.get('/servers/:id', async (req, res) => {
     const episode = Math.max(1, Number(req.query.episode) || 1);
     if (itemIsAnime(item)) {
       const url = helloAnimeEmbedForItem(item, season, episode);
+      const tmdbId = itemTmdbId(item);
+      const mediaType = itemMediaType(item);
+      // MovieDeck servers are listed as a fallback for anime. Some anime
+      // titles are not in the HelloAnime catalog and need another server.
+      const fallback = tmdbId
+        ? MOVIEDECK_SERVERS.map((s) => ({
+            key: s.key,
+            host: s.host,
+            url:
+              mediaType === 'movie'
+                ? s.movie(tmdbId)
+                : s.tv(tmdbId, season, episode),
+            downloads: !!s.downloads,
+            reportsProgress: !!s.reportsProgress,
+          }))
+        : [];
+      const requested = String(req.query.server || '').trim().toLowerCase();
+      const activeMd = MOVIEDECK_SERVERS.find((s) => s.key === requested);
       return res.json({
         id: item.id,
         title: item.title,
         anime: true,
         defaultServer: 'helloanime',
-        activeServer: 'helloanime',
+        activeServer: activeMd ? activeMd.key : 'helloanime',
         season,
         episode,
         servers: [
@@ -2727,6 +2754,7 @@ app.get('/servers/:id', async (req, res) => {
             downloads: false,
             reportsProgress: false,
           },
+          ...fallback,
         ],
       });
     }
@@ -2775,6 +2803,20 @@ app.get('/play/:id', async (req, res) => {
     // Anime plays from HelloAnime. Movies and series play from the MovieDeck
     // server list. Everything else is gone.
     if (itemIsAnime(item)) {
+      // A MovieDeck server can be picked for anime as a fallback. Without a
+      // server (or with "helloanime") anime plays from HelloAnime.
+      const animeServerKey = String(req.query.server || '').trim().toLowerCase();
+      const animeMd = MOVIEDECK_SERVERS.find((s) => s.key === animeServerKey);
+      if (animeMd) {
+        const mdInfo = await buildMovieDeckPlayInfo(
+          req,
+          item,
+          animeMd.key,
+          requestedEpisode,
+          requestedSeason
+        );
+        if (mdInfo) return res.json({ ...mdInfo, ad });
+      }
       const info = await buildHelloAnimePlayInfo(item, requestedEpisode, requestedSeason);
       return res.json({
         streams: [],
