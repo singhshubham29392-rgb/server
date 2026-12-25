@@ -1669,6 +1669,16 @@ app.get('/', (_, res) =>
   })
 );
 
+async function readUserProfile(uid) {
+  try {
+    const snap = await (await rtdb()).ref(`users/${uid}/profile`).get();
+    const value = snap.exists() ? snap.val() : null;
+    return value && typeof value === 'object' ? value : {};
+  } catch {
+    return {};
+  }
+}
+
 app.post(['/auth/login', '/auth/register'], async (req, res) => {
   try {
     const isRegister = req.path.endsWith('register');
@@ -1687,12 +1697,14 @@ app.post(['/auth/login', '/auth/register'], async (req, res) => {
     }
     const data = await authRest(isRegister ? 'signUp' : 'signInWithPassword', email, password);
     const decoded = await admin.auth().verifyIdToken(data.idToken);
-    let displayName = decoded.name || '';
+    const profile = await readUserProfile(decoded.uid);
+    let displayName = decoded.name || profile.name || '';
     if (isRegister) {
       await admin.auth().updateUser(decoded.uid, { displayName: fullName });
       await (await rtdb()).ref(`users/${decoded.uid}/profile`).update({
         name: fullName,
         age,
+        onboarded: false,
         updatedAt: Date.now(),
       });
       displayName = fullName;
@@ -1707,6 +1719,9 @@ app.post(['/auth/login', '/auth/register'], async (req, res) => {
       role: decoded.admin ? 'admin' : 'user',
       email: data.email,
       name: displayName,
+      nickname: profile.nickname || '',
+      gender: profile.gender || '',
+      onboarded: isRegister ? false : profile.onboarded === true,
     });
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message });
@@ -1742,11 +1757,14 @@ app.post('/auth/google', async (req, res) => {
       });
     }
     const decoded = await admin.auth().verifyIdToken(data.idToken);
+    const profile = await readUserProfile(decoded.uid);
     res.json({
       token: data.idToken,
       refreshToken: data.refreshToken || null,
       role: decoded.admin ? 'admin' : 'user',
       email: data.email || decoded.email || null,
+      name: profile.name || decoded.name || '',
+      onboarded: profile.onboarded === true,
     });
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message });
@@ -1791,6 +1809,79 @@ app.post('/auth/refresh', async (req, res) => {
 });
 
 app.post('/auth/logout', (_req, res) => res.json({ ok: true }));
+
+app.post('/auth/forgot-password', async (req, res) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    if (!email.includes('@')) {
+      return res.status(400).json({ error: 'Valid email required' });
+    }
+    const key = process.env.FIREBASE_WEB_API_KEY;
+    if (!key) return res.status(500).json({ error: 'Missing FIREBASE_WEB_API_KEY' });
+    let r;
+    try {
+      r = await fetch(
+        'https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=' +
+          encodeURIComponent(key),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ requestType: 'PASSWORD_RESET', email }),
+          signal: AbortSignal.timeout(12000),
+        }
+      );
+    } catch {
+      return res.status(503).json({ error: 'Cannot reach email service. Try again.' });
+    }
+    // Unknown emails are ignored so this response does not reveal accounts.
+    res.json({ ok: true, sent: r.ok });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.get('/profile', async (req, res) => {
+  try {
+    const u = await currentUser(req);
+    if (!u) return res.status(401).json({ error: 'Authentication required' });
+    const profile = await readUserProfile(u.uid);
+    res.json({ profile, onboarded: profile.onboarded === true });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/profile', async (req, res) => {
+  try {
+    const u = await currentUser(req);
+    if (!u) return res.status(401).json({ error: 'Authentication required' });
+    const body = req.body || {};
+    const updates = {};
+    if (typeof body.name === 'string' && body.name.trim()) {
+      updates.name = body.name.trim().slice(0, 80);
+    }
+    if (typeof body.nickname === 'string') {
+      updates.nickname = body.nickname.trim().slice(0, 80);
+    }
+    if (typeof body.gender === 'string' && body.gender.trim()) {
+      updates.gender = body.gender.trim().slice(0, 32);
+    }
+    if (typeof body.photo === 'string') {
+      const photo = body.photo.trim();
+      if (!photo) updates.photo = '';
+      else if (photo.length <= 400000) updates.photo = photo;
+    }
+    if (body.onboarded === true) updates.onboarded = true;
+    if (Object.keys(updates).length > 0) {
+      updates.updatedAt = Date.now();
+      await (await rtdb()).ref(`users/${u.uid}/profile`).update(updates);
+    }
+    const profile = await readUserProfile(u.uid);
+    res.json({ profile, onboarded: profile.onboarded === true });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
 
 function formatCatalogRows(rawMap, c, isAdminUser) {
   const items = Object.values(rawMap || {}).filter(
@@ -3126,6 +3217,7 @@ app.get('/comments/:titleId', async (req, res) => {
           id,
           name: String(c?.name || 'User'),
           text: String(c?.text || ''),
+          photo: String(c?.photo || ''),
           createdAt: Number(c?.createdAt) || 0,
           likes: likedBy.length,
           liked: !!u && likedBy.includes(u.uid),
@@ -3158,7 +3250,14 @@ app.post('/comments/:titleId', async (req, res) => {
     if (!name) name = 'Guest';
     const d = await rtdb();
     const ref = d.ref(`titleComments/${commentKey(req.params.titleId)}`).push();
-    const entry = { name: name.slice(0, 60), text, createdAt: Date.now() };
+    const rawPhoto = String(req.body?.photo || '').trim();
+    const photo = rawPhoto.length <= 400000 ? rawPhoto : '';
+    const entry = {
+      name: name.slice(0, 60),
+      text,
+      photo,
+      createdAt: Date.now(),
+    };
     await ref.set(entry);
     res.json({ id: ref.key, ...entry, likes: 0, liked: false });
   } catch (e) {
