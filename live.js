@@ -1,4 +1,8 @@
 const FAMELACK_BASE = "https://raw.githubusercontent.com/famelack/famelack-data/main/tv";
+const FAMELACK_BASES = [
+  FAMELACK_BASE,
+  "https://cdn.jsdelivr.net/gh/famelack/famelack-data@main/tv",
+];
 
 const CHANNEL_SOURCES = [
   { file: "categories/sports.json", category: "Sports" },
@@ -41,7 +45,30 @@ const FEATURED_CHANNEL_NAMES = [
   "zee news",
 ];
 
+const CRICKET_SCOREPANEL_URL =
+  "https://site.web.api.espn.com/apis/site/v2/sports/cricket/scorepanel";
+
 const liveCommentsStore = {};
+const liveViewersStore = {};
+
+function liveKey(title) {
+  return String(title || "general").replace(/[.#$\[\]/]/g, "_");
+}
+
+function normalizeComment(id, raw, fallbackTime) {
+  if (!raw || typeof raw !== "object") return null;
+  const text = String(raw.text || raw.comment || "").trim();
+  if (!text) return null;
+  return {
+    id: String(raw.id || id || ""),
+    name: String(raw.name || raw.user || "User").slice(0, 60),
+    text,
+    photo: String(raw.photo || ""),
+    time: String(raw.time || fallbackTime || "Just now"),
+    badge: raw.badge || null,
+    createdAt: Number(raw.createdAt) || 0,
+  };
+}
 
 function isHttpUrl(value) {
   if (typeof value !== "string") return false;
@@ -156,14 +183,22 @@ async function fetchJson(url, timeoutMs = 8000) {
   return response;
 }
 
+async function fetchFamelackJson(file, timeoutMs = 8000) {
+  for (const base of FAMELACK_BASES) {
+    try {
+      const response = await fetchJson(`${base}/${file}`, timeoutMs);
+      if (response && response.ok) return await response.json();
+    } catch (_) {
+      // Try the next mirror.
+    }
+  }
+  throw new Error(`Famelack source unavailable: ${file}`);
+}
+
 async function loadChannels() {
   const results = await Promise.allSettled(
     CHANNEL_SOURCES.map(async (source) => {
-      const response = await fetchJson(`${FAMELACK_BASE}/${source.file}`);
-      if (!response || !response.ok) {
-        throw new Error(`Channel source unavailable: ${source.file}`);
-      }
-      const data = await response.json();
+      const data = await fetchFamelackJson(source.file, 9000);
       return { category: source.category, data };
     })
   );
@@ -229,20 +264,25 @@ function formatMatch(event, meta, streams) {
   const awayScore = away?.score != null ? String(away.score) : "";
   const hasScore = homeScore !== "" && awayScore !== "";
   const startsAt = Date.parse(event.date || "") || Date.now();
-  const allNames = `${title} ${meta.league} ${meta.sport}`.toLowerCase();
+  const allNames = `${title} ${homeName} ${awayName} ${meta.league} ${meta.sport}`;
+  const homeLogo = home?.team?.logo || home?.logo || "";
+  const awayLogo = away?.team?.logo || away?.logo || "";
   return {
     id: String(event.id || `${meta.league}-${startsAt}`),
     name: title,
     category_name: `${meta.sport} • ${meta.league}`,
     sport: meta.sport,
     league: meta.league,
-    is_india: allNames.includes("india"),
+    is_india: /\bindia\b/i.test(allNames),
     is_live: state === "in",
     status_detail: cleanName(status.shortDetail || status.detail || status.description || ""),
     score: hasScore ? `${homeScore} - ${awayScore}` : "",
     starts_at: startsAt,
-    home_logo: home?.team?.logo || "",
-    away_logo: away?.team?.logo || "",
+    home: homeName,
+    away: awayName,
+    home_logo: homeLogo,
+    away_logo: awayLogo,
+    poster: homeLogo || awayLogo,
     iframe: "",
     sources: { streams },
   };
@@ -275,25 +315,21 @@ async function loadMatches() {
   }
 
   let sportsStreams = [];
-  let fallbackChannels = [];
   try {
-    const sportsResponse = await fetchJson(`${FAMELACK_BASE}/categories/sports.json`, 8000);
-    if (sportsResponse && sportsResponse.ok) {
-      const sportsData = await sportsResponse.json();
-      if (Array.isArray(sportsData)) {
-        fallbackChannels = sportsData
-          .map((item, index) => normalizeChannel(item, "Sports", index))
-          .filter(Boolean);
-        const seen = new Set();
-        for (const channel of fallbackChannels) {
-          for (const url of channel.sources.streams || []) {
-            if (seen.has(url)) continue;
-            seen.add(url);
-            sportsStreams.push(url);
-          }
+    const sportsData = await fetchFamelackJson("categories/sports.json", 8000);
+    if (Array.isArray(sportsData)) {
+      const channels = sportsData
+        .map((item, index) => normalizeChannel(item, "Sports", index))
+        .filter(Boolean);
+      const seen = new Set();
+      for (const channel of channels) {
+        for (const url of channel.sources.streams || []) {
+          if (seen.has(url)) continue;
+          seen.add(url);
+          sportsStreams.push(url);
         }
-        sportsStreams = sportsStreams.slice(0, 36);
       }
+      sportsStreams = sportsStreams.slice(0, 36);
     }
   } catch (_) {
     // Matches can still show schedule without streams.
@@ -309,43 +345,41 @@ async function loadMatches() {
     }
   }
 
-  const liveFirst = matches
-    .sort((a, b) => {
-      const liveDiff = Number(b.is_live) - Number(a.is_live);
-      if (liveDiff !== 0) return liveDiff;
-      return a.starts_at - b.starts_at;
-    })
-    .slice(0, 40);
-
-  if (liveFirst.length) {
-    return { matches: liveFirst };
+  // Cricket series are not in fixed ESPN scoreboards. Discover active series
+  // from the ESPN cricket score panel and add their live/upcoming matches.
+  try {
+    const cricketResponse = await fetchJson(CRICKET_SCOREPANEL_URL, 8000);
+    if (cricketResponse && cricketResponse.ok) {
+      const cricketData = await cricketResponse.json();
+      const groups = Array.isArray(cricketData?.scores) ? cricketData.scores : [];
+      for (const group of groups) {
+        const league = cleanName(group?.leagues?.[0]?.name) || "Cricket";
+        const events = Array.isArray(group?.events) ? group.events : [];
+        for (const event of events) {
+          const state = String(event.status?.type?.state || "").toLowerCase();
+          if (state === "post") continue;
+          matches.push(formatMatch(event, { sport: "Cricket", league }, sportsStreams));
+        }
+      }
+    }
+  } catch (_) {
+    // Football/basketball matches are still returned if cricket fails.
   }
 
-  // No scheduled/live events found today: surface playable live sports
-  // channels so the Matches tab is still useful.
-  const fallbackMatches = fallbackChannels.slice(0, 30).map((channel) => ({
-    id: `sports-${channel.id}`,
-    name: channel.name,
-    category_name: "Live Sports",
-    sport: "Sports",
-    league: "Live TV",
-    is_india: channel.is_india,
-    is_live: true,
-    status_detail: "LIVE NOW",
-    score: "",
-    starts_at: Date.now(),
-    home_logo: "",
-    away_logo: "",
-    iframe: channel.iframe || "",
-    sources: channel.sources,
-  }));
-  if (!fallbackMatches.length) {
-    throw new Error("Matches unavailable");
-  }
-  return { matches: fallbackMatches };
+  // India matches always stay on top. Within each group, live matches first.
+  const sorted = matches.sort((a, b) => {
+    const indiaDiff = Number(b.is_india) - Number(a.is_india);
+    if (indiaDiff !== 0) return indiaDiff;
+    const liveDiff = Number(b.is_live) - Number(a.is_live);
+    if (liveDiff !== 0) return liveDiff;
+    return a.starts_at - b.starts_at;
+  });
+
+  return { matches: sorted.slice(0, 50) };
 }
 
-export function installLiveRoutes(app) {
+export function installLiveRoutes(app, options = {}) {
+  const getRtdb = typeof options.rtdb === "function" ? options.rtdb : null;
   // Live TV Channels (Famelack public dataset, direct HLS streams)
   app.get("/live/channels", async (_req, res) => {
     try {
@@ -369,21 +403,33 @@ export function installLiveRoutes(app) {
     }
   });
 
-  // Realtime Live Comments endpoints
-  app.get("/live/comments", (req, res) => {
+  // Realtime Live Comments (stored in RTDB; memory fallback for tests)
+  app.get("/live/comments", async (req, res) => {
     const title = String(req.query.title || "general");
-    const stored = liveCommentsStore[title];
-    const comments = Array.isArray(stored) && stored.length
-      ? stored
-      : [
-          { name: "Rohan Sharma 🇮🇳", text: "Come on India! Bring home the trophy! 🏆🔥", time: "Just now", badge: "TOP FAN", photo: "" },
-          { name: "Priya Patel", text: "What a magnificent 66m shot by King Kohli! 👑💥", time: "1m ago", badge: null, photo: "" },
-          { name: "Amit Verma", text: "Hitman Sharma on fire today! 100 loading... ⚡", time: "2m ago", badge: "SUBSCRIBER", photo: "" },
-        ];
-    return res.json(comments.slice(-80));
+    let rawList = [];
+    if (getRtdb) {
+      try {
+        const d = await getRtdb();
+        const snap = await d.ref(`liveComments/${liveKey(title)}`).get();
+        const map = snap.exists() && snap.val() && typeof snap.val() === "object"
+          ? snap.val()
+          : {};
+        rawList = Object.entries(map).map(([id, value]) => ({ id, ...value }));
+      } catch (_) {
+        rawList = liveCommentsStore[title] || [];
+      }
+    } else {
+      rawList = liveCommentsStore[title] || [];
+    }
+    const comments = rawList
+      .map((c) => normalizeComment(c.id, c))
+      .filter(Boolean)
+      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+      .slice(-80);
+    return res.json(comments);
   });
 
-  app.post("/live/comments", (req, res) => {
+  app.post("/live/comments", async (req, res) => {
     const { title, text, name, photo } = req.body || {};
     const trimmed = String(text || "").trim();
     if (!trimmed) {
@@ -393,23 +439,45 @@ export function installLiveRoutes(app) {
       return res.status(400).json({ error: "Comment is too long" });
     }
     const key = String(title || "general");
-    if (!Array.isArray(liveCommentsStore[key])) {
-      liveCommentsStore[key] = [];
-    }
     const rawPhoto = String(photo || "").trim();
     const newEntry = {
       name: String(name || "You").trim().slice(0, 60) || "You",
       text: trimmed,
       photo: rawPhoto.length <= 400000 ? rawPhoto : "",
       time: "Just now",
-      isUser: false,
-      badge: "FAN",
+      badge: null,
       createdAt: Date.now(),
     };
+    if (getRtdb) {
+      try {
+        const d = await getRtdb();
+        const ref = d.ref(`liveComments/${liveKey(key)}`).push();
+        await ref.set(newEntry);
+        return res.json({ success: true, comment: { id: ref.key, ...newEntry } });
+      } catch (_) {
+        // Fall back to process memory below.
+      }
+    }
+    if (!Array.isArray(liveCommentsStore[key])) liveCommentsStore[key] = [];
     liveCommentsStore[key].push(newEntry);
     if (liveCommentsStore[key].length > 80) {
       liveCommentsStore[key] = liveCommentsStore[key].slice(-80);
     }
     return res.json({ success: true, comment: newEntry });
+  });
+
+  // Live viewer count: active viewers in the last 30 seconds.
+  app.get("/live/viewers", (req, res) => {
+    const title = String(req.query.title || "general");
+    const viewerId = String(req.query.id || "").trim().slice(0, 80);
+    const now = Date.now();
+    if (!liveViewersStore[title]) liveViewersStore[title] = {};
+    const viewers = liveViewersStore[title];
+    for (const [id, seen] of Object.entries(viewers)) {
+      if (now - Number(seen || 0) > 30000) delete viewers[id];
+    }
+    if (viewerId) viewers[viewerId] = now;
+    res.set("Cache-Control", "no-store");
+    return res.json({ viewers: Object.keys(viewers).length });
   });
 }

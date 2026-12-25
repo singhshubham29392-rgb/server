@@ -3331,7 +3331,7 @@ app.get('/actor/:name', async (req, res) => {
   }
 });
 
-installLiveRoutes(app);
+installLiveRoutes(app, { rtdb });
 
 // Public app version control stored at settings/version_control in RTDB.
 // Example: { "1.1.0": false, "1.2.0": true }.
