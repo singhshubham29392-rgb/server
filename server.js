@@ -1168,6 +1168,7 @@ body.fills #v{z-index:9999}
   // long time and the app would keep showing its loader.
   tellBridge({ event: 'frame-loaded' });
   frame.addEventListener('load', function() {
+    tellBridge({ event: 'embed-loaded' });
     post({ type: 'vidrift:get-state' });
     post({ type: 'vidrift:fullscreen-state', on: false });
     if (START > 0) post({ type: 'vidrift:resume', currentTime: START });
