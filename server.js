@@ -1163,6 +1163,10 @@ body.fills #v{z-index:9999}
       }
     } catch (_) {}
   }
+  // The wrapper page itself is ready now. Do not wait for the embed iframe
+  // load event: slow third-party scripts inside the embed can delay it for a
+  // long time and the app would keep showing its loader.
+  tellBridge({ event: 'frame-loaded' });
   frame.addEventListener('load', function() {
     post({ type: 'vidrift:get-state' });
     post({ type: 'vidrift:fullscreen-state', on: false });
