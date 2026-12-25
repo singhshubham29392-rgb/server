@@ -3346,7 +3346,9 @@ app.get('/version-control', async (_req, res) => {
       : value;
     const versions = {};
     for (const [key, allowed] of Object.entries(source)) {
-      if (typeof allowed === 'boolean') versions[String(key)] = allowed;
+      if (typeof allowed !== 'boolean') continue;
+      const normalized = String(key).trim().replace(/_/g, '.');
+      if (normalized) versions[normalized] = allowed;
     }
     res.set('Cache-Control', 'no-store');
     res.json({
