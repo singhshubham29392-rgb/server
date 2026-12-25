@@ -28,6 +28,83 @@ const DEFAULT = {
   hidden: [],
 };
 
+// Streaming servers used by MovieDeck for movies and series. Each provider
+// accepts TMDB ids. Playback order matches https://moviedeck.xyz/script.js.
+const MOVIEDECK_SERVERS = [
+  {
+    key: 'vidgold',
+    host: 'VidGold',
+    movie: (id) => `https://player.vidgold.net/embed/movie/${id}`,
+    tv: (id, s, e) => `https://player.vidgold.net/embed/tv/${id}/${s}/${e}`,
+  },
+  {
+    key: 'vidfast',
+    host: 'VidFast',
+    reportsProgress: true,
+    movie: (id) => `https://vidfast.vc/movie/${id}?autoPlay=true`,
+    tv: (id, s, e) => `https://vidfast.vc/tv/${id}/${s}/${e}?autoPlay=true`,
+  },
+  {
+    key: 'vidlink',
+    host: 'VidLink',
+    reportsProgress: true,
+    movie: (id) => `https://vidlink.pro/movie/${id}?autoplay=true&primaryColor=ffffff`,
+    tv: (id, s, e) => `https://vidlink.pro/tv/${id}/${s}/${e}?autoplay=true&primaryColor=ffffff`,
+  },
+  {
+    key: 'xpass',
+    host: 'Xpass',
+    movie: (id) => `https://play.xpass.top/e/movie/${id}`,
+    tv: (id, s, e) => `https://play.xpass.top/e/tv/${id}/${s}/${e}`,
+  },
+  {
+    key: 'vidrock',
+    host: 'VidRock',
+    movie: (id) => `https://vidrock.net/embed/movie/${id}?autoplay=true`,
+    tv: (id, s, e) => `https://vidrock.net/embed/tv/${id}/${s}/${e}?autoplay=true&nextbutton=false&episodeselector=false`,
+  },
+  {
+    key: 'vidnest',
+    host: 'VidNest',
+    movie: (id) => `https://vidnest.fun/movie/${id}`,
+    tv: (id, s, e) => `https://vidnest.fun/tv/${id}/${s}/${e}`,
+  },
+  {
+    key: 'primesrc',
+    host: 'PrimeSrc',
+    movie: (id) => `https://primesrc.me/embed/movie?tmdb=${id}`,
+    tv: (id, s, e) => `https://primesrc.me/embed/tv?tmdb=${id}&season=${s}&episode=${e}`,
+  },
+  {
+    key: 'vidrift',
+    host: 'VidRift',
+    downloads: true,
+    movie: (id) => `https://embed.vidrift.net/embed/movie/${id}?download=1`,
+    tv: (id, s, e) => `https://embed.vidrift.net/embed/tv/${id}/${s}/${e}?download=1`,
+  },
+  {
+    key: 'vidapi',
+    host: 'VidAPI',
+    movie: (id) => `https://vaplayer.ru/embed/movie/${id}`,
+    tv: (id, s, e) => `https://vaplayer.ru/embed/tv/${id}/${s}/${e}`,
+  },
+  {
+    key: 'vidstuck',
+    host: 'VidStuck',
+    movie: (id) => `https://vidstuck.cc/embed/movie/${id}`,
+    tv: (id, s, e) => `https://vidstuck.cc/embed/tv/${id}/${s}/${e}`,
+  },
+  {
+    key: 'vidmario',
+    host: 'VidMario',
+    movie: (id) => `https://player.vidmario.net/embed/movie/${id}`,
+    tv: (id, s, e) => `https://player.vidmario.net/embed/tv/${id}/${s}/${e}`,
+  },
+];
+const DEFAULT_MOVIEDECK_SERVER = MOVIEDECK_SERVERS[0].key;
+const HELLO_ANIME_API = 'https://blakiteapi.xyz/api/getAllAnime.php';
+const HELLO_ANIME_EMBED_BASE = 'https://blakiteapi.xyz/embed/';
+
 let initPromise;
 let refreshPromise = null;
 let syncPromise = null;
@@ -683,9 +760,187 @@ function parseTmdbPublicId(id) {
   return { mediaType: match[1], tmdbId: match[2] };
 }
 
+function parseHelloAnimeId(id) {
+  const m = /^ha:(movie|tv):(\d+)$/.exec(String(id || ''));
+  return m ? { mediaType: m[1], tmdbId: m[2] } : null;
+}
+
+function getMovieDeckServer(key) {
+  const found = MOVIEDECK_SERVERS.find((s) => s.key === String(key || ''));
+  return found || MOVIEDECK_SERVERS[0];
+}
+
+function itemTmdbId(item) {
+  const direct = String(item?.tmdbId || '').trim();
+  if (direct) return direct;
+  const parsed = parseTmdbPublicId(item?.id);
+  if (parsed) return parsed.tmdbId;
+  const ha = parseHelloAnimeId(item?.id);
+  if (ha) return ha.tmdbId;
+  try {
+    const id = new URL(String(item?.page || '')).searchParams.get('id');
+    if (id && /^\d+$/.test(id)) return id;
+  } catch {}
+  return '';
+}
+
+function itemMediaType(item) {
+  const mt = String(item?.mediaType || '').toLowerCase();
+  if (mt === 'movie' || mt === 'tv') return mt;
+  if (mt === 'series' || mt === 'drama') return 'tv';
+  if (mt === 'anime') return String(item?.kind || '').toLowerCase() === 'movie' ? 'movie' : 'tv';
+  const parsed = parseTmdbPublicId(item?.id) || parseHelloAnimeId(item?.id);
+  if (parsed) return parsed.mediaType;
+  if (String(item?.kind || '').toLowerCase() === 'movie') return 'movie';
+  return 'tv';
+}
+
+function itemIsAnime(item) {
+  const cat = String(item?.category || '').toLowerCase();
+  const mt = String(item?.mediaType || '').toLowerCase();
+  const src = String(item?.source || '').toLowerCase();
+  const page = String(item?.page || '').toLowerCase();
+  return (
+    cat === 'anime' ||
+    mt === 'anime' ||
+    src.includes('helloanime') ||
+    src.includes('blakite') ||
+    page.includes('helloanime.in') ||
+    page.includes('blakiteapi.xyz')
+  );
+}
+
+function helloAnimeEmbedForItem(item, season = 1, episode = 1) {
+  const tmdbId = itemTmdbId(item);
+  if (!tmdbId) return '';
+  if (itemMediaType(item) === 'movie') {
+    return `${HELLO_ANIME_EMBED_BASE}${encodeURIComponent(tmdbId)}`;
+  }
+  return `${HELLO_ANIME_EMBED_BASE}${encodeURIComponent(tmdbId)}/${season}-${episode}`;
+}
+
+function movieDeckUrlForItem(item, serverKey, season = 1, episode = 1) {
+  const server = getMovieDeckServer(serverKey);
+  const tmdbId = itemTmdbId(item);
+  if (!tmdbId) return '';
+  return itemMediaType(item) === 'movie'
+    ? server.movie(tmdbId)
+    : server.tv(tmdbId, season, episode);
+}
+
+let helloAnimeCache = null;
+let helloAnimePending = null;
+
+async function fetchHelloAnimeCatalog() {
+  if (helloAnimeCache && helloAnimeCache.expires > Date.now()) return helloAnimeCache;
+  if (helloAnimePending) return helloAnimePending;
+  helloAnimePending = (async () => {
+    try {
+      const r = await fetch(HELLO_ANIME_API, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+          Accept: 'application/json, text/plain, */*',
+          Referer: 'https://helloanime.in/',
+        },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!r.ok) return null;
+      const j = await r.json();
+      const groups = j?.data || {};
+      const rows = [];
+      for (const [groupKey, mediaType] of [
+        ['movies', 'movie'],
+        ['series', 'tv'],
+      ]) {
+        const group = groups[groupKey] || {};
+        for (const entry of Object.values(group)) {
+          if (!entry || !entry.tmdbId || !entry.title) continue;
+          const isMovie = mediaType === 'movie';
+          const rawTitle = String(entry.title).trim();
+          const title =
+            rawTitle.replace(/\s*\((?:[^()]*dubbed)\)\s*$/i, '').trim() || rawTitle;
+          const meta = entry.TMDB_DATA || {};
+          const seasonMap =
+            entry.seasons && typeof entry.seasons === 'object' ? entry.seasons : {};
+          const seasons = !isMovie
+            ? Object.values(seasonMap)
+                .map((s) => ({
+                  season: Number(s.seasonNumber) || 0,
+                  name: `Season ${Number(s.seasonNumber) || 0}`,
+                  episodeCount: Number(s.totalEpisodes) || 0,
+                }))
+                .filter((s) => s.season >= 0 && s.episodeCount > 0)
+                .sort((a, b) => a.season - b.season)
+            : [];
+          rows.push({
+            id: `ha:${mediaType}:${entry.tmdbId}`,
+            title,
+            kind: 'cartoon',
+            category: 'anime',
+            poster: entry.IMAGES?.poster || entry.IMAGES?.backdrop || '',
+            backdrop: entry.IMAGES?.backdrop || '',
+            overview: meta.synopsis || '',
+            rating: Number(meta.rating) || 0,
+            year: String(meta.releaseDate || '').slice(0, 4),
+            releaseDate: meta.releaseDate || '',
+            genres: Array.isArray(meta.genres) ? meta.genres.filter(Boolean) : [],
+            region: 'Japan',
+            language: 'ja',
+            popularity: Number(meta.rating) || 0,
+            tmdbId: String(entry.tmdbId),
+            mediaType,
+            source: 'helloanime.in',
+            page: helloAnimeEmbedForItem({ tmdbId: entry.tmdbId, mediaType }, 1, 1),
+            seasons,
+          });
+        }
+      }
+      helloAnimeCache = { value: rows, expires: Date.now() + 10 * 60 * 1000 };
+      return helloAnimeCache;
+    } catch {
+      return null;
+    } finally {
+      helloAnimePending = null;
+    }
+  })();
+  return helloAnimePending;
+}
+
+async function helloAnimeCatalogRows(c, isAdminUser) {
+  const cache = await fetchHelloAnimeCatalog();
+  if (!cache?.value?.length) return [];
+  const map = {};
+  for (const row of cache.value) map[row.id] = row;
+  return formatCatalogRows(map, c, isAdminUser);
+}
+
 // Finds a title in RTDB. TMDB search results are not stored in RTDB anymore,
 // so ids like "tmdb:movie:603" are resolved from TMDB on demand.
 async function resolveTitleItem(id) {
+  const ha = parseHelloAnimeId(id);
+  if (ha) {
+    const cache = await fetchHelloAnimeCatalog();
+    const found = cache?.value?.find(
+      (x) => x.tmdbId === ha.tmdbId && x.mediaType === ha.mediaType
+    );
+    if (found) return found;
+    const data = await fetchTmdb(`/${ha.mediaType}/${ha.tmdbId}`);
+    if (!data || (!data.title && !data.name)) return null;
+    return {
+      id: String(id),
+      title: data.title || data.name,
+      kind: 'cartoon',
+      category: 'anime',
+      poster: data.poster_path ? `https://image.tmdb.org/t/p/w500${data.poster_path}` : '',
+      overview: data.overview || '',
+      tmdbId: ha.tmdbId,
+      mediaType: ha.mediaType,
+      source: 'helloanime.in',
+      page: helloAnimeEmbedForItem({ tmdbId: ha.tmdbId, mediaType: ha.mediaType }, 1, 1),
+      seasons: [],
+    };
+  }
   const d = await rtdb();
   const snap = await d.ref('titles/' + id).get();
   if (snap.exists()) return snap.val();
@@ -836,6 +1091,128 @@ async function buildVidriftPlayInfo(item, embedBase, requestedEpisode, requested
     page = withVidriftParams(base, item);
   }
   return { page, seasons, episodes, episodeInfo };
+}
+
+// HelloAnime (anime) playback. The site plays through its embed page: the
+// embed page is loaded directly in the app WebView.
+async function buildHelloAnimePlayInfo(item, requestedEpisode, requestedSeason) {
+  const mediaType = itemMediaType(item);
+  const isMovie = mediaType === 'movie';
+  const tmdbId = itemTmdbId(item);
+  let allSeasons =
+    Array.isArray(item?.seasons) && item.seasons.length > 0 ? item.seasons : [];
+  if (!isMovie && allSeasons.length === 0) {
+    const cache = await fetchHelloAnimeCatalog();
+    const found = cache?.value?.find(
+      (x) => x.tmdbId === tmdbId && x.mediaType === mediaType
+    );
+    if (found?.seasons?.length) allSeasons = found.seasons;
+  }
+  if (!isMovie && allSeasons.length === 0) {
+    const t = await fetchTmdbTvSeasons({ tmdbId });
+    allSeasons = t.map((s) => ({
+      season: s.season,
+      name: s.name,
+      episodeCount: s.episodeCount,
+    }));
+  }
+  const seasons = !isMovie
+    ? allSeasons.map((s) => ({
+        season: s.season,
+        name: s.name || `Season ${s.season}`,
+        episodeCount: s.episodeCount,
+      }))
+    : [];
+  const wanted = Number(requestedSeason);
+  const activeSeason =
+    Number.isFinite(wanted) && wanted >= 0
+      ? wanted
+      : seasons.find((s) => s.season >= 1)?.season ?? 1;
+  const episodes = [];
+  const episodeInfo = {};
+  if (!isMovie) {
+    const meta = seasons.find((s) => s.season === activeSeason) || seasons[0];
+    const count = Math.min(meta?.episodeCount || 0, 300);
+    for (let ep = 1; ep <= count; ep++) {
+      const url = helloAnimeEmbedForItem(item, activeSeason, ep);
+      episodes.push(url);
+      episodeInfo[url] = {
+        season: activeSeason,
+        episode: ep,
+        name: `Episode ${ep}`,
+      };
+    }
+  }
+  const requested = String(requestedEpisode || '').trim();
+  let page = '';
+  if (requested && episodes.includes(requested)) page = requested;
+  else if (requested && requested.includes('blakiteapi.xyz/embed/')) page = requested;
+  else if (!isMovie && episodes.length > 0) page = episodes[0];
+  else page = helloAnimeEmbedForItem(item, activeSeason, 1);
+  return { page, frameUrl: '', episodes, seasons, episodeInfo };
+}
+
+// MovieDeck playback for movies and series: build the embed URL for the
+// selected server. Frame URLs wrap the embed through /frame.
+async function buildMovieDeckPlayInfo(req, item, serverKey, requestedEpisode, requestedSeason) {
+  const server = getMovieDeckServer(serverKey);
+  const tmdbId = itemTmdbId(item);
+  if (!tmdbId) return null;
+  const mediaType = itemMediaType(item);
+  const isMovie = mediaType === 'movie';
+  const seasons = [];
+  const episodes = [];
+  const episodeInfo = {};
+  let activeSeason = 1;
+  if (!isMovie) {
+    const allSeasons = await fetchTmdbTvSeasons({ tmdbId });
+    const wanted = Number(requestedSeason);
+    activeSeason =
+      Number.isFinite(wanted) && wanted >= 0
+        ? wanted
+        : allSeasons.find((s) => s.season >= 1)?.season ?? 1;
+    for (const s of allSeasons) {
+      seasons.push({ season: s.season, name: s.name, episodeCount: s.episodeCount });
+    }
+    const meta = allSeasons.find((s) => s.season === activeSeason);
+    const count = Math.min(meta?.episodeCount || 0, 300);
+    for (let ep = 1; ep <= count; ep++) {
+      const url = server.tv(tmdbId, activeSeason, ep);
+      episodes.push(url);
+      episodeInfo[url] = {
+        season: activeSeason,
+        episode: ep,
+        name: `Episode ${ep}`,
+      };
+    }
+  }
+  const requested = String(requestedEpisode || '').trim();
+  let page = '';
+  if (requested && episodes.includes(requested)) {
+    page = requested;
+  } else if (
+    requested &&
+    /^https:\/\//i.test(requested) &&
+    host(requested).toLowerCase() === host(server.movie(1)).toLowerCase()
+  ) {
+    page = requested;
+  } else if (!isMovie && episodes.length > 0) {
+    page = episodes[0];
+  } else if (!isMovie) {
+    page = server.tv(tmdbId, activeSeason, 1);
+  } else {
+    page = server.movie(tmdbId);
+  }
+  return {
+    streams: [],
+    streamHeaders: {},
+    page,
+    frameUrl: frameUrlFor(req, page) || '',
+    episodes,
+    seasons,
+    episodeInfo,
+    server: server.key,
+  };
 }
 
 async function refresh() {
@@ -1054,6 +1431,17 @@ async function authRest(method, email, password) {
 const EMBED_ALLOWED_HOSTS = new Set([
   'embed.vidrift.net',
   'embed.vidrift.in',
+  'player.vidgold.net',
+  'vidfast.vc',
+  'vidlink.pro',
+  'play.xpass.top',
+  'vidrock.net',
+  'vidnest.fun',
+  'primesrc.me',
+  'vaplayer.ru',
+  'vidstuck.cc',
+  'player.vidmario.net',
+  'blakiteapi.xyz',
   'www.youtube.com',
   'youtube.com',
   'm.youtube.com',
@@ -1066,6 +1454,17 @@ const EMBED_ALLOWED_HOSTS = new Set([
 const EMBED_CSP_SOURCES = [
   'https://embed.vidrift.net',
   'https://embed.vidrift.in',
+  'https://player.vidgold.net',
+  'https://vidfast.vc',
+  'https://vidlink.pro',
+  'https://play.xpass.top',
+  'https://vidrock.net',
+  'https://vidnest.fun',
+  'https://primesrc.me',
+  'https://vaplayer.ru',
+  'https://vidstuck.cc',
+  'https://player.vidmario.net',
+  'https://blakiteapi.xyz',
   'https://www.youtube.com',
   'https://www.youtube-nocookie.com',
   'https://player.vimeo.com',
@@ -1098,6 +1497,13 @@ function normalizeEmbedUrl(raw) {
   }
   if (h === 'player.vimeo.com') {
     return u.pathname.startsWith('/video/') ? u.href : '';
+  }
+
+  // MovieDeck partners and the HelloAnime embed.
+  const isYouTube = h === 'youtu.be' || h.includes('youtube.com') || h.includes('youtube-nocookie.com');
+  if (!isYouTube) {
+    if (!u.pathname || u.pathname === '/') return '';
+    return u.href;
   }
 
   let youtubeId = '';
@@ -1516,7 +1922,12 @@ app.get('/catalog', async (req, res) => {
       await refresh();
       snap = await d.ref('titles').get();
     }
-    const rows = formatCatalogRows(snap.exists() ? snap.val() : {}, c, !!u?.admin);
+    let rows = formatCatalogRows(snap.exists() ? snap.val() : {}, c, !!u?.admin);
+    const animeRows = await helloAnimeCatalogRows(c, !!u?.admin);
+    if (animeRows.length > 0) {
+      rows = rows.filter((r) => String(r.category || '').toLowerCase() !== 'anime');
+      rows = [...rows, ...animeRows];
+    }
     res.json(rows);
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -1617,13 +2028,31 @@ app.get('/recommendations', async (req, res) => {
     if (interests.length === 0) return res.json([]);
 
     const snap = await d.ref('titles').get();
-    const rows = formatCatalogRows(snap.exists() ? snap.val() : {}, c, !!u?.admin);
+    let rows = formatCatalogRows(snap.exists() ? snap.val() : {}, c, !!u?.admin);
+    const animeRows = await helloAnimeCatalogRows(c, !!u?.admin);
+    if (animeRows.length > 0) {
+      rows = rows.filter((r) => String(r.category || '').toLowerCase() !== 'anime');
+    }
     const ranked = rows
       .map((row) => ({ row, score: interestScore(row, interests) }))
       .filter((x) => x.score > 0)
       .sort((a, b) => b.score - a.score || b.row.popularity - a.row.popularity)
       .slice(0, 60)
       .map((x) => x.row);
+    if (animeRows.length > 0) {
+      const extra = animeRows
+        .map((row) => ({ row, score: interestScore(row, interests) || 0 }))
+        .sort(
+          (a, b) =>
+            b.score - a.score ||
+            (Number(b.row.rating) || 0) - (Number(a.row.rating) || 0)
+        )
+        .slice(0, 18)
+        .map((x) => x.row);
+      for (const row of extra) {
+        if (!ranked.some((r) => r.id === row.id)) ranked.push(row);
+      }
+    }
     res.json(ranked);
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -1695,7 +2124,17 @@ app.get('/search', async (req, res) => {
     for (const item of [...liveMatches, ...localMatches]) {
       if (item && item.id) mergedMap[item.id] = item;
     }
-    const rows = formatCatalogRows(mergedMap, c, !!u?.admin);
+    let rows = formatCatalogRows(mergedMap, c, !!u?.admin);
+    rows = rows.filter((r) => String(r.category || '').toLowerCase() !== 'anime');
+    try {
+      const animeRows = await helloAnimeCatalogRows(c, !!u?.admin);
+      for (const row of animeRows) {
+        const hay = normSearchText(row.title);
+        if (qTokens.length > 0 && qTokens.every((token) => hay.includes(token))) {
+          rows.push(row);
+        }
+      }
+    } catch {}
     const scores = new Map();
     for (const row of rows) {
       scores.set(row.id, searchScore(row, q));
@@ -2009,7 +2448,9 @@ app.get('/details/:id', async (req, res) => {
     const item = await resolveTitleItem(req.params.id);
     if (!item) return res.status(404).json({ error: 'Title not found' });
     if (c.hidden.includes(item.id)) return res.status(404).json({ error: 'Hidden' });
-    const embedUrl = vidriftPageForItem(item) || vidriftEmbedUrl(item);
+    const embedUrl = itemIsAnime(item)
+      ? helloAnimeEmbedForItem(item)
+      : movieDeckUrlForItem(item, req.query.server);
     const cacheRef = d.ref('detailsCache/' + detailsCacheKey(item.id));
 
     try {
@@ -2025,7 +2466,7 @@ app.get('/details/:id', async (req, res) => {
           return res.json({
             ...cached.details,
             embedUrl,
-            frameUrl: frameUrlFor(req, embedUrl),
+            frameUrl: itemIsAnime(item) ? '' : frameUrlFor(req, embedUrl),
             serverMeta: {
               tmdbKeyConfigured: !!process.env.TMDB_API_KEY,
               tmdbId: item.tmdbId || '',
@@ -2134,13 +2575,72 @@ app.get('/details/:id', async (req, res) => {
     res.json({
       ...payload,
       embedUrl,
-      frameUrl: frameUrlFor(req, embedUrl),
+      frameUrl: itemIsAnime(item) ? '' : frameUrlFor(req, embedUrl),
       serverMeta: {
         tmdbKeyConfigured: !!process.env.TMDB_API_KEY,
         tmdbId: item.tmdbId || '',
         mediaType: item.mediaType || '',
         tmdbError,
       },
+    });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Server list for the in-app Servers tab: stream URLs per MovieDeck server,
+// or the HelloAnime stream for anime.
+app.get('/servers/:id', async (req, res) => {
+  try {
+    const c = await cfg();
+    const item = await resolveTitleItem(req.params.id);
+    if (!item) return res.status(404).json({ error: 'Title not found' });
+    if (c.hidden.includes(item.id)) return res.status(404).json({ error: 'Hidden' });
+    const season = Math.max(1, Number(req.query.season) || 1);
+    const episode = Math.max(1, Number(req.query.episode) || 1);
+    if (itemIsAnime(item)) {
+      const url = helloAnimeEmbedForItem(item, season, episode);
+      return res.json({
+        id: item.id,
+        title: item.title,
+        anime: true,
+        defaultServer: 'helloanime',
+        activeServer: 'helloanime',
+        season,
+        episode,
+        servers: [
+          {
+            key: 'helloanime',
+            host: 'HelloAnime',
+            url,
+            downloads: false,
+            reportsProgress: false,
+          },
+        ],
+      });
+    }
+    const tmdbId = itemTmdbId(item);
+    if (!tmdbId) {
+      return res.status(404).json({ error: 'No stream servers for this title' });
+    }
+    const mediaType = itemMediaType(item);
+    const servers = MOVIEDECK_SERVERS.map((s) => ({
+      key: s.key,
+      host: s.host,
+      url: mediaType === 'movie' ? s.movie(tmdbId) : s.tv(tmdbId, season, episode),
+      downloads: !!s.downloads,
+      reportsProgress: !!s.reportsProgress,
+    }));
+    const active = getMovieDeckServer(String(req.query.server || DEFAULT_MOVIEDECK_SERVER));
+    res.json({
+      id: item.id,
+      title: item.title,
+      anime: false,
+      defaultServer: DEFAULT_MOVIEDECK_SERVER,
+      activeServer: active.key,
+      season,
+      episode,
+      servers,
     });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -2161,6 +2661,35 @@ app.get('/play/:id', async (req, res) => {
       seasonQuery === undefined || seasonQuery === '' ? NaN : Number(seasonQuery);
     const ad = c.ads.length ? c.ads[Math.floor(Math.random() * c.ads.length)] : '';
 
+    // Anime plays from HelloAnime. Movies and series play from the MovieDeck
+    // server list. Everything else is gone.
+    if (itemIsAnime(item)) {
+      const info = await buildHelloAnimePlayInfo(item, requestedEpisode, requestedSeason);
+      return res.json({
+        streams: [],
+        streamHeaders: {},
+        page: info.page,
+        frameUrl: '',
+        episodes: info.episodes,
+        seasons: info.seasons,
+        episodeInfo: info.episodeInfo,
+        ad,
+        server: 'helloanime',
+      });
+    }
+    const movieDeckInfo = await buildMovieDeckPlayInfo(
+      req,
+      item,
+      String(req.query.server || DEFAULT_MOVIEDECK_SERVER),
+      requestedEpisode,
+      requestedSeason
+    );
+    if (!movieDeckInfo) {
+      return res.status(404).json({ error: 'No playable source found' });
+    }
+    return res.json({ ...movieDeckInfo, ad });
+
+    // Legacy source code below is no longer used.
     // VidRift titles are played with VidRift's own iframe embed. Directly
     // opening an /embed/* URL returns 403; the app frames it inside a page.
     const embedBase = vidriftPageForItem(item);
