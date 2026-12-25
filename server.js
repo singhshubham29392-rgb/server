@@ -2588,6 +2588,117 @@ app.get('/details/:id', async (req, res) => {
   }
 });
 
+// Streaming platforms shown on the Home page. Provider ids are TMDB watch
+// providers for India.
+const STREAMING_PLATFORMS = [
+  { key: 'netflix', name: 'Netflix', provider: 8, color: '#E50914' },
+  { key: 'jiohotstar', name: 'JioHotstar', provider: 2336, color: '#1F4FD8' },
+  { key: 'crunchyroll', name: 'Crunchyroll', provider: 283, color: '#F47521' },
+  { key: 'primevideo', name: 'Prime Video', provider: 119, color: '#00A8E1' },
+  { key: 'appletv', name: 'Apple TV+', provider: 350, color: '#2B2B30' },
+  { key: 'zee5', name: 'ZEE5', provider: 232, color: '#8230C6' },
+  { key: 'sonyliv', name: 'SonyLIV', provider: 237, color: '#E6B800' },
+];
+
+const platformCache = new Map();
+
+function platformDiscoverRow(item, mediaType, forceAnime = false) {
+  const row = tmdbRowFromItem(item, mediaType);
+  if (forceAnime) {
+    row.kind = 'cartoon';
+    row.category = 'anime';
+  }
+  return row;
+}
+
+// Titles available on a streaming platform: movies, series and anime.
+app.get('/platform/:key', async (req, res) => {
+  try {
+    const platform = STREAMING_PLATFORMS.find((p) => p.key === req.params.key);
+    if (!platform) return res.status(404).json({ error: 'Unknown platform' });
+    const kind = ['all', 'movie', 'series', 'anime'].includes(String(req.query.kind))
+      ? String(req.query.kind)
+      : 'all';
+    const page = Math.min(Math.max(Number(req.query.page) || 1, 1), 20);
+    const cacheKey = `${platform.key}:${kind}:${page}`;
+    const cached = platformCache.get(cacheKey);
+    if (cached && cached.expires > Date.now()) return res.json(cached.value);
+
+    const baseParams = {
+      with_watch_providers: platform.provider,
+      watch_region: 'IN',
+      with_watch_monetization_types: 'flatrate',
+      sort_by: 'popularity.desc',
+      page,
+      include_adult: false,
+    };
+    const calls = [];
+    const addDiscover = (mediaType, params, anime) => {
+      calls.push(
+        fetchTmdb(`/discover/${mediaType}`, params).then((j) => ({
+          j,
+          mediaType,
+          anime,
+        }))
+      );
+    };
+    if (kind === 'movie') {
+      addDiscover('movie', baseParams, false);
+    } else if (kind === 'series') {
+      addDiscover('tv', baseParams, false);
+    } else if (kind === 'anime') {
+      const animeParams = {
+        ...baseParams,
+        with_genres: '16',
+        with_original_language: 'ja',
+      };
+      addDiscover('movie', animeParams, true);
+      addDiscover('tv', animeParams, true);
+    } else {
+      addDiscover('movie', baseParams, false);
+      addDiscover('tv', baseParams, false);
+    }
+    const settled = await Promise.allSettled(calls);
+    const rows = [];
+    let totalPages = 1;
+    for (const result of settled) {
+      if (!result || result.status !== 'fulfilled' || !result.value?.j) continue;
+      const { j, mediaType, anime } = result.value;
+      totalPages = Math.max(totalPages, Number(j.total_pages) || 1);
+      for (const item of j.results || []) {
+        const row = platformDiscoverRow(item, mediaType, anime);
+        if (row?.id && row?.title) rows.push(row);
+      }
+    }
+    const seen = new Set();
+    const unique = rows.filter((row) => {
+      if (seen.has(row.id)) return false;
+      seen.add(row.id);
+      return true;
+    });
+    unique.sort(
+      (a, b) => (Number(b.popularity) || 0) - (Number(a.popularity) || 0)
+    );
+    const maxPage = Math.min(totalPages, 20);
+    const payload = {
+      key: platform.key,
+      name: platform.name,
+      kind,
+      page,
+      hasMore: page < maxPage,
+      totalPages: maxPage,
+      items: unique,
+    };
+    platformCache.set(cacheKey, {
+      value: payload,
+      expires: Date.now() + 10 * 60 * 1000,
+    });
+    res.json(payload);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // Server list for the in-app Servers tab: stream URLs per MovieDeck server,
 // or the HelloAnime stream for anime.
 app.get('/servers/:id', async (req, res) => {
