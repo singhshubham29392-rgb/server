@@ -2317,18 +2317,40 @@ async function resolveVidriftDirectUrl(embedUrl) {
     });
     if (!response.ok) return '';
     const html = await response.text();
-    const pick = (key) => {
-      const match = html.match(new RegExp(`"${key}":"([^"]+)"`));
-      if (!match) return '';
-      return match[1]
+    const unescape = (value) =>
+      value
         .replace(/\\u0026/gi, '&')
         .replace(/\\\//g, '/')
         .replace(/&amp;/g, '&');
+    const pick = (key) => {
+      const match = html.match(new RegExp(`"${key}":"([^"]+)"`));
+      if (!match) return '';
+      return unescape(match[1]);
     };
+    // Orion stream entries look like:
+    // {"index":0,"url":"/api/orion/<hash>/master.m3u8","name":"Orion · Hindi",...}
+    let hindi = '';
+    let firstOrion = '';
+    const streamRe =
+      /\{"index":\d+,"url":"([^"]+)","proxyUrl":"([^"]*)"[^{}]*?"name":"([^"]*)"/g;
+    let m;
+    while ((m = streamRe.exec(html)) !== null) {
+      const raw = unescape(m[1] || m[2] || '');
+      if (!raw) continue;
+      const abs = raw.startsWith('http')
+        ? raw
+        : `https://embed.vidrift.net${raw.startsWith('/') ? '' : '/'}${raw}`;
+      if (!firstOrion) firstOrion = abs;
+      const dub = String(m[3] || '').split(' · ')[1] || '';
+      if (!hindi && dub.toLowerCase() === 'hindi') hindi = abs;
+    }
+    // Prefer a Hindi dub when VidRift has one.
     return (
+      hindi ||
       pick('bigbangUrl') ||
       pick('bigbangFallback') ||
       pick('bigbangLast') ||
+      firstOrion ||
       ''
     );
   } catch {
@@ -2368,7 +2390,18 @@ app.get('/download/:id', async (req, res) => {
           page: info.page,
         });
       }
-      return res.status(404).json({ error: 'No download source found for this title.' });
+      // Datacenter hosts are often blocked by VidRift. Let the app resolve
+      // the stream from the embed page on the device network.
+      return res.json({
+        url: '',
+        kind: 'embed',
+        embedUrl: info.page,
+        headers: {
+          Referer: 'https://embed.vidrift.net/',
+          'User-Agent': DOWNLOAD_UA,
+        },
+        page: info.page,
+      });
     }
 
     const streams = Array.isArray(item.streams)
