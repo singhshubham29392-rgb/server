@@ -23,7 +23,7 @@ const ANIMOSTREAM_SOURCE = 'https://www.animostream.xyz/';
 const DEFAULT = {
   sources: ['https://vidrift.net/'],
   ads: [],
-  order: ['movie', 'series', 'cartoon'],
+  order: ['movie', 'series', 'anime'],
   priority: [],
   hidden: [],
 };
@@ -66,65 +66,75 @@ async function fetchTmdbSearch(query, mediaType, page = 1) {
   });
 }
 
-function tmdbSearchRows(json, mediaType) {
-  const genreNames = {
-    28: 'Action',
-    12: 'Adventure',
-    16: 'Animation',
-    35: 'Comedy',
-    80: 'Crime',
-    99: 'Documentary',
-    18: 'Drama',
-    10751: 'Family',
-    14: 'Fantasy',
-    36: 'History',
-    27: 'Horror',
-    10402: 'Music',
-    9648: 'Mystery',
-    10749: 'Romance',
-    878: 'Sci-Fi',
-    53: 'Thriller',
-    10752: 'War',
-    37: 'Western',
-    10759: 'Action & Adventure',
-    10765: 'Sci-Fi & Fantasy',
-    10768: 'War & Politics',
+const TMDB_GENRE_NAMES = {
+  28: 'Action',
+  12: 'Adventure',
+  16: 'Animation',
+  35: 'Comedy',
+  80: 'Crime',
+  99: 'Documentary',
+  18: 'Drama',
+  10751: 'Family',
+  14: 'Fantasy',
+  36: 'History',
+  27: 'Horror',
+  10402: 'Music',
+  9648: 'Mystery',
+  10749: 'Romance',
+  878: 'Sci-Fi',
+  53: 'Thriller',
+  10752: 'War',
+  37: 'Western',
+  10759: 'Action & Adventure',
+  10765: 'Sci-Fi & Fantasy',
+  10768: 'War & Politics',
+};
+
+function tmdbRowFromItem(item, mediaType) {
+  const title = item.title || item.name || '';
+  const tmdbId = String(item.id || '');
+  const isMovie = mediaType === 'movie';
+  const isAnime =
+    !isMovie &&
+    (item.origin_country || []).includes('JP') &&
+    (item.genre_ids || []).includes(16);
+  const year = (item.release_date || item.first_air_date || '').slice(0, 4);
+  const language = item.original_language || '';
+  return {
+    id: `tmdb:${mediaType}:${tmdbId}`,
+    title,
+    kind: isMovie ? 'movie' : isAnime ? 'cartoon' : 'series',
+    category: isMovie
+      ? 'movie'
+      : isAnime
+      ? 'anime'
+      : language === 'ko'
+      ? 'kdrama'
+      : 'tv',
+    genres: (item.genre_ids || [])
+      .map((id) => TMDB_GENRE_NAMES[id])
+      .filter(Boolean),
+    region: (item.origin_country || [])[0] || 'Other',
+    language,
+    year,
+    releaseDate: item.release_date || item.first_air_date || '',
+    popularity: Number(item.popularity) || 0,
+    rating: Number(item.vote_average) || 0,
+    overview: item.overview || '',
+    poster: item.poster_path
+      ? `https://image.tmdb.org/t/p/w500${item.poster_path}`
+      : '',
+    source: 'vidrift.net',
+    page: isMovie
+      ? `https://embed.vidrift.net/embed/movie/${tmdbId}`
+      : `https://embed.vidrift.net/embed/tv/${tmdbId}/1/1`,
+    tmdbId,
+    mediaType: isMovie ? 'movie' : 'tv',
   };
-  return (json?.results || []).map((item) => {
-    const title = item.title || item.name || '';
-    const tmdbId = String(item.id || '');
-    const isMovie = mediaType === 'movie';
-    const isAnime =
-      !isMovie &&
-      (item.origin_country || []).includes('JP') &&
-      (item.genre_ids || []).includes(16);
-    const year = (item.release_date || item.first_air_date || '').slice(0, 4);
-    return {
-      id: `tmdb:${mediaType}:${tmdbId}`,
-      title,
-      kind: isMovie ? 'movie' : isAnime ? 'cartoon' : 'series',
-      category: isMovie ? 'movie' : isAnime ? 'anime' : 'tv',
-      genres: (item.genre_ids || [])
-        .map((id) => genreNames[id])
-        .filter(Boolean),
-      region: (item.origin_country || [])[0] || 'Other',
-      language: item.original_language || '',
-      year,
-      releaseDate: item.release_date || item.first_air_date || '',
-      popularity: Number(item.popularity) || 0,
-      rating: Number(item.vote_average) || 0,
-      overview: item.overview || '',
-      poster: item.poster_path
-        ? `https://image.tmdb.org/t/p/w500${item.poster_path}`
-        : '',
-      source: 'vidrift.net',
-      page: isMovie
-        ? `https://embed.vidrift.net/embed/movie/${tmdbId}`
-        : `https://embed.vidrift.net/embed/tv/${tmdbId}/1/1`,
-      tmdbId,
-      mediaType: isMovie ? 'movie' : 'tv',
-    };
-  });
+}
+
+function tmdbSearchRows(json, mediaType) {
+  return (json?.results || []).map((item) => tmdbRowFromItem(item, mediaType));
 }
 
 function dedupeSources(sources) {
@@ -667,6 +677,32 @@ function vidriftPageForItem(item) {
   return vidriftEmbedUrl(item);
 }
 
+function parseTmdbPublicId(id) {
+  const match = /^tmdb:(movie|tv):(\d+)$/.exec(String(id || ''));
+  if (!match) return null;
+  return { mediaType: match[1], tmdbId: match[2] };
+}
+
+// Finds a title in RTDB. TMDB search results are not stored in RTDB anymore,
+// so ids like "tmdb:movie:603" are resolved from TMDB on demand.
+async function resolveTitleItem(id) {
+  const d = await rtdb();
+  const snap = await d.ref('titles/' + id).get();
+  if (snap.exists()) return snap.val();
+  const parsed = parseTmdbPublicId(id);
+  if (!parsed) return null;
+  const data = await fetchTmdb(`/${parsed.mediaType}/${parsed.tmdbId}`);
+  if (!data || (!data.title && !data.name)) return null;
+  const enriched = {
+    ...data,
+    genre_ids: Array.isArray(data.genres)
+      ? data.genres.map((genre) => genre.id)
+      : [],
+  };
+  const row = tmdbRowFromItem(enriched, parsed.mediaType);
+  return { ...row, id: String(id) };
+}
+
 function withVidriftParams(base, item) {
   try {
     const u = new URL(base);
@@ -758,13 +794,14 @@ async function buildVidriftPlayInfo(item, embedBase, requestedEpisode, requested
   const seasons = [];
   const episodes = [];
   const episodeInfo = {};
+  let activeSeason = 1;
 
   if (isVidriftSeries(item) && base) {
     const allSeasons = await fetchTmdbTvSeasons(item);
     const current = parseVidriftPosition(
       requested && isVidriftEmbedUrl(requested) ? requested : base
     );
-    const activeSeason =
+    activeSeason =
       Number.isFinite(requestedSeason) && requestedSeason >= 0
         ? requestedSeason
         : current.season;
@@ -789,10 +826,12 @@ async function buildVidriftPlayInfo(item, embedBase, requestedEpisode, requested
   }
 
   let page;
-  if (requested && /^https:\/\//i.test(requested)) {
+  if (requested && isVidriftEmbedUrl(requested)) {
     page = requested;
   } else if (episodes.length > 0) {
     page = episodes[0];
+  } else if (isVidriftSeries(item) && isVidriftEmbedUrl(base)) {
+    page = withVidriftParams(vidriftEpisodeUrl(base, activeSeason, 1), item);
   } else {
     page = withVidriftParams(base, item);
   }
@@ -1386,9 +1425,13 @@ function formatCatalogRows(rawMap, c, isAdminUser) {
       }
       return row;
     });
+  const kindRank = (kind) => {
+    const index = c.order.indexOf(kind);
+    return index < 0 ? c.order.length : index;
+  };
   compact.sort(
     (a, b) =>
-      c.order.indexOf(a.kind) - c.order.indexOf(b.kind) ||
+      kindRank(a.kind) - kindRank(b.kind) ||
       (c.priority.indexOf(a.id) < 0 ? 99999 : c.priority.indexOf(a.id)) -
         (c.priority.indexOf(b.id) < 0 ? 99999 : c.priority.indexOf(b.id))
   );
@@ -1403,6 +1446,9 @@ function inferCategory(item) {
     if (type === 'series') return 'tv';
     if (type === 'movie') return 'movie';
   } catch {}
+  if (kind === 'series' && String(item.language || '').toLowerCase() === 'ko') {
+    return 'kdrama';
+  }
   if (kind === 'cartoon') return 'anime';
   if (kind === 'series') return 'tv';
   return kind === 'movie' ? 'movie' : '';
@@ -1572,7 +1618,7 @@ app.get('/recommendations', async (req, res) => {
       .map((row) => ({ row, score: interestScore(row, interests) }))
       .filter((x) => x.score > 0)
       .sort((a, b) => b.score - a.score || b.row.popularity - a.row.popularity)
-      .slice(0, 32)
+      .slice(0, 60)
       .map((x) => x.row);
     res.json(ranked);
   } catch (e) {
@@ -1580,68 +1626,82 @@ app.get('/recommendations', async (req, res) => {
   }
 });
 
+function normSearchText(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function searchScore(row, query) {
+  const q = normSearchText(query);
+  const title = normSearchText(row?.title);
+  if (!q || !title) return 0;
+  if (title === q) return 100;
+  if (title.startsWith(q)) return 70;
+  const words = title.split(' ');
+  if (words.some((word) => word.startsWith(q))) return 55;
+  if (title.includes(q)) return 40;
+  const tokens = q.split(' ').filter(Boolean);
+  if (tokens.length > 1 && tokens.every((token) => title.includes(token))) {
+    return 30;
+  }
+  return 0;
+}
+
 app.get('/search', async (req, res) => {
   try {
     const q = String(req.query.q || '').trim();
     const d = await rtdb();
     const c = await cfg();
     const u = await currentUser(req);
+    if (q.length < 2) return res.json([]);
 
+    const qTokens = normSearchText(q).split(' ').filter(Boolean);
     const snap = await d.ref('titles').get();
     const storedMap = snap.exists() ? snap.val() : {};
-    if (q.length < 2) {
-      return res.json(formatCatalogRows(storedMap, c, !!u?.admin));
-    }
+    const localMatches = Object.values(storedMap).filter((x) => {
+      if (!x) return false;
+      const hay = normSearchText(x.title);
+      return qTokens.length > 0 && qTokens.every((token) => hay.includes(token));
+    });
 
-    const qLower = q.toLowerCase();
-    const localMatches = Object.values(storedMap).filter(
-      (x) =>
-        x &&
-        (String(x.title || '').toLowerCase().includes(qLower) ||
-          String(x.source || '').toLowerCase().includes(qLower))
-    );
-
-    const liveUpdates = {};
     const liveMatches = [];
     try {
-      const pages = await Promise.all(
-        Array.from({ length: 5 }, (_, index) => index + 1).flatMap((page) => [
-          fetchTmdbSearch(q, 'movie', page),
-          fetchTmdbSearch(q, 'tv', page),
-        ])
-      );
+      const requests = [];
+      for (let page = 1; page <= 5; page++) {
+        requests.push(fetchTmdbSearch(q, 'movie', page));
+        requests.push(fetchTmdbSearch(q, 'tv', page));
+      }
+      // One failed TMDB call must not drop the other results.
+      const pages = await Promise.allSettled(requests);
       for (let i = 0; i < pages.length; i++) {
-        if (!pages[i]) continue;
+        const result = pages[i];
+        if (!result || result.status !== 'fulfilled' || !result.value) continue;
         const mediaType = i % 2 === 0 ? 'movie' : 'tv';
-        for (const record of tmdbSearchRows(pages[i], mediaType)) {
+        for (const record of tmdbSearchRows(result.value, mediaType)) {
           if (!record.id || !record.title) continue;
-          liveUpdates[record.id] = {
-            ...(storedMap[record.id] || {}),
-            ...record,
-          };
-          liveMatches.push(liveUpdates[record.id]);
+          liveMatches.push({ ...(storedMap[record.id] || {}), ...record });
         }
       }
     } catch {}
-
-    if (Object.keys(liveUpdates).length > 0) {
-      await d.ref('titles').update(liveUpdates);
-    }
 
     const mergedMap = {};
     for (const item of [...liveMatches, ...localMatches]) {
       if (item && item.id) mergedMap[item.id] = item;
     }
-    const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-    const qTokens = norm(q).split(/\s+/).filter(Boolean);
-    const matchingMap = {};
-    for (const item of Object.values(mergedMap)) {
-      const hay = norm(`${item.title || ''} ${item.source || ''}`);
-      if (qTokens.every((t) => hay.includes(t))) {
-        matchingMap[item.id] = item;
-      }
+    const rows = formatCatalogRows(mergedMap, c, !!u?.admin);
+    const scores = new Map();
+    for (const row of rows) {
+      scores.set(row.id, searchScore(row, q));
     }
-    res.json(formatCatalogRows(matchingMap, c, !!u?.admin));
+    rows.sort(
+      (a, b) =>
+        (scores.get(b.id) || 0) - (scores.get(a.id) || 0) ||
+        (Number(b.popularity) || 0) - (Number(a.popularity) || 0) ||
+        String(a.title || '').localeCompare(String(b.title || ''))
+    );
+    res.json(rows);
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -1941,9 +2001,8 @@ app.get('/details/:id', async (req, res) => {
   try {
     const d = await rtdb();
     const c = await cfg();
-    const snap = await d.ref('titles/' + req.params.id).get();
-    if (!snap.exists()) return res.status(404).json({ error: 'Title not found' });
-    const item = snap.val();
+    const item = await resolveTitleItem(req.params.id);
+    if (!item) return res.status(404).json({ error: 'Title not found' });
     if (c.hidden.includes(item.id)) return res.status(404).json({ error: 'Hidden' });
     const embedUrl = vidriftPageForItem(item) || vidriftEmbedUrl(item);
     const cacheRef = d.ref('detailsCache/' + detailsCacheKey(item.id));
@@ -2087,9 +2146,8 @@ app.get('/play/:id', async (req, res) => {
   try {
     const d = await rtdb();
     const c = await cfg();
-    const snap = await d.ref('titles/' + req.params.id).get();
-    if (!snap.exists()) return res.status(404).json({ error: 'Title not found' });
-    const item = snap.val();
+    const item = await resolveTitleItem(req.params.id);
+    if (!item) return res.status(404).json({ error: 'Title not found' });
     if (c.hidden.includes(item.id)) return res.status(404).json({ error: 'Hidden' });
 
     const requestedEpisode = String(req.query.episode || '').trim();
@@ -2236,6 +2294,134 @@ app.get('/play/:id', async (req, res) => {
   }
 });
 
+// Public title comments, ratings and actor lookup. These routes sit before the
+// auth gate: guests can read comments, signed-in users can write.
+function commentKey(titleId) {
+  return String(titleId || '').replace(/[.#$/[\]]/g, '_');
+}
+
+app.get('/comments/:titleId', async (req, res) => {
+  try {
+    const d = await rtdb();
+    const u = await currentUser(req);
+    const snap = await d
+      .ref(`titleComments/${commentKey(req.params.titleId)}`)
+      .get();
+    const map = snap.exists() ? snap.val() : {};
+    const list = Object.entries(map)
+      .map(([id, c]) => {
+        const likedBy =
+          c?.likedBy && typeof c.likedBy === 'object' ? Object.keys(c.likedBy) : [];
+        return {
+          id,
+          name: String(c?.name || 'User'),
+          text: String(c?.text || ''),
+          createdAt: Number(c?.createdAt) || 0,
+          likes: likedBy.length,
+          liked: !!u && likedBy.includes(u.uid),
+        };
+      })
+      .filter((x) => x.text)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 100);
+    res.json(list);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/comments/:titleId', async (req, res) => {
+  try {
+    const text = String(req.body?.text || '').trim();
+    if (!text) return res.status(400).json({ error: 'Comment text required' });
+    if (text.length > 500) {
+      return res.status(400).json({ error: 'Comment is too long' });
+    }
+    const u = await currentUser(req);
+    let name = String(req.body?.name || '').trim();
+    if (!name && u) {
+      try {
+        name = (await admin.auth().getUser(u.uid)).displayName || '';
+      } catch {}
+      if (!name) name = String(u.name || u.email || '').split('@')[0];
+    }
+    if (!name) name = 'Guest';
+    const d = await rtdb();
+    const ref = d.ref(`titleComments/${commentKey(req.params.titleId)}`).push();
+    const entry = { name: name.slice(0, 60), text, createdAt: Date.now() };
+    await ref.set(entry);
+    res.json({ id: ref.key, ...entry, likes: 0, liked: false });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/comments/:titleId/:commentId/like', async (req, res) => {
+  try {
+    const u = await currentUser(req);
+    if (!u) return res.status(401).json({ error: 'Sign in required' });
+    const enabled = req.body?.enabled === true;
+    const base = `titleComments/${commentKey(req.params.titleId)}/${
+      req.params.commentId
+    }/likedBy/${u.uid}`;
+    const d = await rtdb();
+    if (enabled) await d.ref(base).set(true);
+    else await d.ref(base).remove();
+    const snap = await d
+      .ref(
+        `titleComments/${commentKey(req.params.titleId)}/${
+          req.params.commentId
+        }/likedBy`
+      )
+      .get();
+    const likes = snap.exists() ? Object.keys(snap.val()).length : 0;
+    res.json({ ok: true, likes, liked: enabled });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.post('/rating', async (req, res) => {
+  try {
+    const u = await currentUser(req);
+    if (!u) return res.status(401).json({ error: 'Authentication required' });
+    const titleId = String(req.body?.title_id || '');
+    const stars = Number(req.body?.rating);
+    if (!titleId || !Number.isFinite(stars) || stars < 1 || stars > 5) {
+      return res.status(400).json({ error: 'Valid title_id and 1-5 rating required' });
+    }
+    const d = await rtdb();
+    await d
+      .ref(`users/${u.uid}/ratings/${commentKey(titleId)}`)
+      .set({ stars: Math.round(stars), updated: Date.now() });
+    res.json({ ok: true, rating: Math.round(stars) });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.get('/actor/:name', async (req, res) => {
+  try {
+    const name = String(req.params.name || '').trim();
+    if (!name) return res.json([]);
+    const search = await fetchTmdb('/search/person', {
+      query: name,
+      include_adult: false,
+    });
+    const person = (search?.results || [])[0];
+    if (!person) return res.json([]);
+    const credits = await fetchTmdb(`/person/${person.id}/combined_credits`);
+    const rows = (credits?.cast || [])
+      .filter((c) => c.media_type === 'movie' || c.media_type === 'tv')
+      .sort((a, b) => (Number(b.popularity) || 0) - (Number(a.popularity) || 0))
+      .slice(0, 40)
+      .map((c) => tmdbRowFromItem(c, c.media_type));
+    res.json(rows);
+  } catch {
+    res.json([]);
+  }
+});
+
 installLiveRoutes(app);
 
 app.use(async (req, res, next) => {
@@ -2251,15 +2437,24 @@ app.use(async (req, res, next) => {
 app.get('/library', async (req, res) => {
   try {
     const d = await rtdb();
-    const [pSnap, fSnap] = await Promise.all([
+    const [pSnap, fSnap, rSnap] = await Promise.all([
       d.ref(`users/${req.user.uid}/progress`).get(),
       d.ref(`users/${req.user.uid}/favorites`).get(),
+      d.ref(`users/${req.user.uid}/ratings`).get(),
     ]);
     const progress = Object.values(pSnap.exists() ? pSnap.val() : {}).sort(
       (a, b) => (b.updated || 0) - (a.updated || 0)
     );
     const favorites = Object.keys(fSnap.exists() ? fSnap.val() : {});
-    res.json({ progress, favorites });
+    const ratings = {};
+    const ratingsRaw = rSnap.exists() ? rSnap.val() : {};
+    for (const [key, value] of Object.entries(ratingsRaw)) {
+      const stars = Number(value?.stars ?? value);
+      if (Number.isFinite(stars) && stars >= 1 && stars <= 5) {
+        ratings[key] = Math.round(stars);
+      }
+    }
+    res.json({ progress, favorites, ratings });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
