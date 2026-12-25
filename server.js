@@ -3333,6 +3333,32 @@ app.get('/actor/:name', async (req, res) => {
 
 installLiveRoutes(app);
 
+// Public app version control stored at settings/version_control in RTDB.
+// Example: { "1.1.0": false, "1.2.0": true }.
+app.get('/version-control', async (_req, res) => {
+  try {
+    const snap = await (await rtdb()).ref('settings/version_control').get();
+    const value = snap.exists() && snap.val() && typeof snap.val() === 'object'
+      ? snap.val()
+      : {};
+    const source = value.versions && typeof value.versions === 'object'
+      ? value.versions
+      : value;
+    const versions = {};
+    for (const [key, allowed] of Object.entries(source)) {
+      if (typeof allowed === 'boolean') versions[String(key)] = allowed;
+    }
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      versions,
+      message: typeof value.message === 'string' ? value.message : '',
+      updateUrl: typeof value.updateUrl === 'string' ? value.updateUrl : '',
+    });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Version control unavailable' });
+  }
+});
+
 app.use(async (req, res, next) => {
   try {
     req.user = await currentUser(req);
