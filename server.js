@@ -1644,6 +1644,7 @@ function searchScore(row, query) {
   if (title === q) return 100;
   if (title.startsWith(q)) return 70;
   const words = title.split(' ');
+  if (words.some((word) => word === q)) return 62;
   if (words.some((word) => word.startsWith(q))) return 55;
   if (title.includes(q)) return 40;
   const tokens = q.split(' ').filter(Boolean);
@@ -1673,7 +1674,7 @@ app.get('/search', async (req, res) => {
     const liveMatches = [];
     try {
       const requests = [];
-      for (let page = 1; page <= 5; page++) {
+      for (let page = 1; page <= 3; page++) {
         requests.push(fetchTmdbSearch(q, 'movie', page));
         requests.push(fetchTmdbSearch(q, 'tv', page));
       }
@@ -2292,6 +2293,96 @@ app.get('/play/:id', async (req, res) => {
       seasons: [],
       episodeInfo: {},
       ad,
+    });
+  } catch (e) {
+    res.status(502).json({ error: e.message });
+  }
+});
+
+// Download source for a title: a direct HLS/MP4 URL the app can save
+// locally. VidRift embeds carry their main stream URL in the embed page's
+// embedMeta object, so download it with a mobile-browser user agent.
+const DOWNLOAD_UA =
+  'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+
+async function resolveVidriftDirectUrl(embedUrl) {
+  try {
+    const response = await fetch(embedUrl, {
+      headers: {
+        'User-Agent': DOWNLOAD_UA,
+        Referer: 'https://embed.vidrift.net/',
+        Accept: 'text/html,application/xhtml+xml',
+      },
+      signal: AbortSignal.timeout(9000),
+    });
+    if (!response.ok) return '';
+    const html = await response.text();
+    const pick = (key) => {
+      const match = html.match(new RegExp(`"${key}":"([^"]+)"`));
+      if (!match) return '';
+      return match[1]
+        .replace(/\\u0026/gi, '&')
+        .replace(/\\\//g, '/')
+        .replace(/&amp;/g, '&');
+    };
+    return (
+      pick('bigbangUrl') ||
+      pick('bigbangFallback') ||
+      pick('bigbangLast') ||
+      ''
+    );
+  } catch {
+    return '';
+  }
+}
+
+app.get('/download/:id', async (req, res) => {
+  try {
+    const c = await cfg();
+    const item = await resolveTitleItem(req.params.id);
+    if (!item) return res.status(404).json({ error: 'Title not found' });
+    if (c.hidden.includes(item.id)) return res.status(404).json({ error: 'Hidden' });
+
+    const requestedEpisode = String(req.query.episode || '').trim();
+    const seasonQuery = req.query.season;
+    const requestedSeason =
+      seasonQuery === undefined || seasonQuery === '' ? NaN : Number(seasonQuery);
+
+    const embedBase = vidriftPageForItem(item);
+    if (embedBase) {
+      const info = await buildVidriftPlayInfo(
+        item,
+        embedBase,
+        requestedEpisode,
+        requestedSeason
+      );
+      const url = await resolveVidriftDirectUrl(info.page);
+      if (url && /^https:\/\//i.test(url)) {
+        return res.json({
+          url,
+          kind: 'hls',
+          headers: {
+            Referer: 'https://embed.vidrift.net/',
+            'User-Agent': DOWNLOAD_UA,
+          },
+          page: info.page,
+        });
+      }
+      return res.status(404).json({ error: 'No download source found for this title.' });
+    }
+
+    const streams = Array.isArray(item.streams)
+      ? item.streams.filter((u) => /^https:\/\//i.test(String(u || '')))
+      : [];
+    if (streams.length === 0) {
+      return res.status(404).json({ error: 'No download source found for this title.' });
+    }
+    const url = streams[0];
+    return res.json({
+      url,
+      kind: /\.m3u8(?:$|\?)/i.test(url) ? 'hls' : 'file',
+      headers: {},
+      page: item.page || '',
     });
   } catch (e) {
     res.status(502).json({ error: e.message });
