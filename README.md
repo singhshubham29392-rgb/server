@@ -79,12 +79,13 @@ blocked and only the Admin SDK can read/write:
 ```
 
 Room capacity defaults to 10 and is configurable with `ROOM_MAX_PARTICIPANTS`.
-Other optional tuning variables: `ROOM_TTL_MS` (room lifetime, default 6h),
-`ROOM_EMPTY_TTL_MS` (empty room expiry, default 30m), `ROOM_HOST_GRACE_MS`
-(host transfer grace, default 15s), `ROOM_OFFLINE_MS` (heartbeat offline age,
-default 12s), `ROOM_PARTICIPANT_TTL_MS` (stale member cleanup, default 60s),
-`ROOM_BUFFER_TIMEOUT_SEC` (pause-on-buffer timeout, default 10s),
-`ROOM_ENDED_RETENTION_MS` (ended room retention, default 1h).
+A room stays open even when it is empty or everyone leaves. Only the host can
+close (end) a room; anyone with the room code can join until then (unless the
+host locked the room or it is full). Other optional tuning variables:
+`ROOM_HOST_GRACE_MS` (host transfer grace, default 15s), `ROOM_OFFLINE_MS`
+(heartbeat offline age, default 12s), `ROOM_PARTICIPANT_TTL_MS` (stale member
+cleanup, default 60s), `ROOM_BUFFER_TIMEOUT_SEC` (pause-on-buffer timeout,
+default 10s), `ROOM_ENDED_RETENTION_MS` (ended room retention, default 1h).
 
 ### Room endpoints (Bearer Firebase ID token required)
 
@@ -93,8 +94,8 @@ default 12s), `ROOM_PARTICIPANT_TTL_MS` (stale member cleanup, default 60s),
 - `POST /rooms/join` - join by `code` + `displayName`; re-validates title access,
   lock, capacity and ended state. Rate limited.
 - `GET /rooms/:code/state` - snapshot + deltas (`eventSince`, `chatSince`,
-  `activitySince`), presence heartbeat, and room sweep (host grace transfer,
-  stale participant cleanup, expiry).
+  `activitySince`), presence heartbeat, and room sweep (host grace transfer and
+  stale participant cleanup).
 - `POST /rooms/:code/command` - playback command with `eventId`,
   `expectedVersion`, `action` (`start`, `play`, `pause`, `seek`, `skipForward`,
   `skipBackward`, `setRate`, `setControlMode`) and optional `position`, `rate`,
@@ -105,7 +106,7 @@ default 12s), `ROOM_PARTICIPANT_TTL_MS` (stale member cleanup, default 60s),
   `/transfer`, `/chat`, `/react`.
 - `GET /invite/:code` - public HTML invite page that shows only the room code
   (no tokens or private video URLs).
-- `POST /admin/rooms/cleanup` - admin-only cleanup of ended/expired rooms.
+- `POST /admin/rooms/cleanup` - admin-only cleanup of ended rooms.
 
 Room state stores `roomId`, `mediaId`, `hostId`, `playbackStatus`,
 `positionSeconds`, `playbackRate`, `updatedAtServer`, `stateVersion`,

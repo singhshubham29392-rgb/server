@@ -238,7 +238,7 @@ test('only host can kick, transfer host, lock, end or update settings', () => {
   assert.equal(locked.room.locked, true);
 });
 
-test('host leaving transfers host; last member leaving ends room', () => {
+test('host leaving transfers host; room stays open when everyone leaves', () => {
   const room = makeRoom();
   join(room, 'guest1', 'Guest One');
   join(room, 'guest2', 'Guest Two');
@@ -248,11 +248,21 @@ test('host leaving transfers host; last member leaving ends room', () => {
 
   Room.leaveRoom(left.room, { uid: 'guest1' }, { now: T0 + 5000 });
   const last = Room.leaveRoom(left.room, { uid: 'guest2' }, { now: T0 + 6000 });
-  assert.equal(last.room.playbackStatus, 'ended');
-  assert.equal(last.room.endedReason, 'empty');
+  assert.notEqual(last.room.playbackStatus, 'ended');
+  assert.equal(Object.keys(last.room.members).length, 0);
+
+  // The room stays joinable and the next joiner becomes host.
+  const joined = join(last.room, 'guest3', 'Guest Three', T0 + 7000);
+  assert.equal(joined.error, undefined);
+  assert.equal(joined.room.hostId, 'guest3');
+  assert.notEqual(joined.room.playbackStatus, 'ended');
+
+  // Only the host can close the room.
+  const ended = Room.endRoomByHost(joined.room, { uid: 'guest3' }, T0 + 8000);
+  assert.equal(ended.room.playbackStatus, 'ended');
 });
 
-test('sweepRoom transfers host after grace, prunes stale members and expires rooms', () => {
+test('sweepRoom transfers host after grace and prunes stale members without ending the room', () => {
   const config = Room.roomConfig({
     hostGraceMs: 15000,
     offlineMs: 10000,
@@ -272,16 +282,16 @@ test('sweepRoom transfers host after grace, prunes stale members and expires roo
   assert.ok(afterGrace.room.members.host1); // still connected until participant TTL
   assert.equal(afterGrace.changed, true);
 
-  const afterTtl = Room.sweepRoom(afterGrace.room, T0 + 90000, config);
+  const afterTtl = Room.sweepRoom(afterGrace.room, T0 + 20000 + 70000, config);
   assert.equal(afterTtl.room.members.host1, undefined);
   assert.equal(afterTtl.room.members.guest1, undefined);
+  assert.notEqual(afterTtl.room.playbackStatus, 'ended');
 
-  const expired = Room.sweepRoom(afterTtl.room, T0 + 100001, config);
-  assert.equal(expired.room.playbackStatus, 'ended');
-  assert.equal(expired.room.endedReason, 'expired');
+  const later = Room.sweepRoom(afterTtl.room, T0 + 10_000_000, config);
+  assert.notEqual(later.room.playbackStatus, 'ended');
 });
 
-test('empty room expires after configured TTL', () => {
+test('empty room stays open and can be joined until the host ends it', () => {
   const config = Room.roomConfig({
     emptyTtlMs: 30000,
     participantTtlMs: 10000,
@@ -295,9 +305,17 @@ test('empty room expires after configured TTL', () => {
   assert.equal(Object.keys(emptied.room.members).length, 0);
   assert.ok(emptied.room.emptySince > 0);
   assert.equal(emptied.room.playbackStatus, 'lobby');
-  const expired = Room.sweepRoom(emptied.room, T0 + 50000, config);
-  assert.equal(expired.room.playbackStatus, 'ended');
-  assert.equal(expired.room.endedReason, 'inactive');
+  const later = Room.sweepRoom(emptied.room, T0 + 5000000, config);
+  assert.equal(later.room.playbackStatus, 'lobby');
+
+  const joined = Room.joinRoom(
+    later.room,
+    { uid: 'guest1', name: 'Guest One' },
+    { displayName: 'Guest One', now: T0 + 5000001, config }
+  );
+  assert.equal(joined.error, undefined);
+  assert.equal(joined.room.hostId, 'guest1');
+  assert.notEqual(joined.room.playbackStatus, 'ended');
 });
 
 test('chat validates content and reactions toggle per user', () => {

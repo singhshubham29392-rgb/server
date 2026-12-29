@@ -252,11 +252,6 @@ export function sweepRoom(room, now, config = roomConfig()) {
 
   if (!room || room.playbackStatus === 'ended') return { room, changed };
 
-  if (room.expiresAt && now > Number(room.expiresAt)) {
-    endRoomInternal(room, now, room.hostId || '', 'expired', 'This room expired.');
-    return { room, changed: true };
-  }
-
   const members = room.members || {};
   for (const uid of Object.keys(members)) {
     const member = members[uid];
@@ -278,12 +273,10 @@ export function sweepRoom(room, now, config = roomConfig()) {
 
   const remaining = memberList(room);
   if (remaining.length === 0) {
+    // An empty room stays open. It only ends when the host closes it.
     if (!room.emptySince) {
       room.emptySince = now;
       changed = true;
-    } else if (now - Number(room.emptySince) > config.emptyTtlMs) {
-      endRoomInternal(room, now, '', 'inactive', 'This room expired because it was inactive.');
-      return { room, changed: true };
     }
   } else if (room.emptySince) {
     room.emptySince = 0;
@@ -364,6 +357,12 @@ export function joinRoom(room, user, { displayName, now, config = roomConfig() }
     mediaMismatch: false,
   };
   room.members = members;
+  // If the original host is no longer a member, the new joiner becomes host
+  // so the room can still be started and controlled.
+  if (!members[room.hostId]) {
+    room.hostId = user.uid;
+    room.hostName = name;
+  }
   if (room.emptySince) room.emptySince = 0;
   addActivity(room, `${name} joined the room.`, now, 'join');
   bump(room, now, user.uid);
@@ -376,11 +375,12 @@ export function leaveRoom(room, user, { now, config = roomConfig() }) {
   const name = member.name || user.name || 'Viewer';
   delete room.members[user.uid];
   addActivity(room, `${name} left the room.`, now, 'leave');
-  if (Object.keys(room.members).length === 0) {
-    endRoomInternal(room, now, user.uid, 'empty', 'The room ended because everyone left.');
-    return { room, left: true };
-  }
-  if (room.hostId === user.uid) {
+  const remaining = Object.keys(room.members).length;
+  if (remaining === 0) {
+    // The room stays open. The host can rejoin as host, or the next joiner
+    // becomes host when the old host is no longer a member.
+    if (!room.emptySince) room.emptySince = now;
+  } else if (room.hostId === user.uid) {
     const next = pickNextHost(room, now, config);
     if (next) {
       room.hostId = next.uid;
@@ -904,5 +904,6 @@ export function roomIsExpiredForCleanup(room, now, config = roomConfig()) {
   if (room.playbackStatus === 'ended') {
     return now - (Number(room.endedAt) || Number(room.updatedAtServer) || 0) > config.endedRetentionMs;
   }
-  return now > Number(room.expiresAt || 0) + config.endedRetentionMs;
+  // Open rooms stay until the host ends them.
+  return false;
 }
