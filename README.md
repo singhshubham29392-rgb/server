@@ -86,9 +86,10 @@ blocked and only the Admin SDK can read/write:
 ```
 
 Room capacity defaults to 10 and is configurable with `ROOM_MAX_PARTICIPANTS`.
-A room stays open even when it is empty or everyone leaves. Only the host can
-close (end) a room; anyone with the room code can join until then (unless the
-host locked the room or it is full). Other optional tuning variables:
+A room closes automatically when the last participant leaves (or when stale
+participants are swept and nobody is left). A closed room cannot be joined
+again. The host can also end a room at any time; anyone with the room code can
+join until then (unless the host locked the room or it is full). Other optional tuning variables:
 `ROOM_HOST_GRACE_MS` (host transfer grace, default 15s), `ROOM_OFFLINE_MS`
 (heartbeat offline age, default 12s), `ROOM_PARTICIPANT_TTL_MS` (stale member
 cleanup, default 60s), `ROOM_BUFFER_TIMEOUT_SEC` (pause-on-buffer timeout,

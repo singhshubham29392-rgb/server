@@ -238,28 +238,33 @@ test('only host can kick, transfer host, lock, end or update settings', () => {
   assert.equal(locked.room.locked, true);
 });
 
-test('host leaving transfers host; room stays open when everyone leaves', () => {
+test('host leaving transfers host; room closes automatically when everyone leaves', () => {
   const room = makeRoom();
   join(room, 'guest1', 'Guest One');
   join(room, 'guest2', 'Guest Two');
   const left = Room.leaveRoom(room, { uid: 'host1' }, { now: T0 + 4000 });
   assert.equal(left.room.hostId, 'guest1');
   assert.equal(left.room.members.host1, undefined);
+  assert.notEqual(left.room.playbackStatus, 'ended');
 
   Room.leaveRoom(left.room, { uid: 'guest1' }, { now: T0 + 5000 });
   const last = Room.leaveRoom(left.room, { uid: 'guest2' }, { now: T0 + 6000 });
-  assert.notEqual(last.room.playbackStatus, 'ended');
+  assert.equal(last.ended, true);
+  assert.equal(last.room.playbackStatus, 'ended');
+  assert.equal(last.room.endedReason, 'empty');
   assert.equal(Object.keys(last.room.members).length, 0);
+  assert.equal(last.room.voice ? Object.keys(last.room.voice).length : 0, 0);
 
-  // The room stays joinable and the next joiner becomes host.
+  // An automatically closed room cannot be joined again.
   const joined = join(last.room, 'guest3', 'Guest Three', T0 + 7000);
-  assert.equal(joined.error, undefined);
-  assert.equal(joined.room.hostId, 'guest3');
-  assert.notEqual(joined.room.playbackStatus, 'ended');
-
-  // Only the host can close the room.
-  const ended = Room.endRoomByHost(joined.room, { uid: 'guest3' }, T0 + 8000);
-  assert.equal(ended.room.playbackStatus, 'ended');
+  assert.equal(joined.code, 'ROOM_ENDED');
+  assert.equal(joined.status, 410);
+  const rejoined = Room.joinRoom(
+    { ...last.room },
+    { uid: 'guest3', name: 'Guest Three' },
+    { displayName: 'Guest Three', now: T0 + 7100 }
+  );
+  assert.equal(rejoined.code, 'ROOM_ENDED');
 });
 
 test('sweepRoom transfers host after grace and prunes stale members without ending the room', () => {
@@ -281,17 +286,24 @@ test('sweepRoom transfers host after grace and prunes stale members without endi
   assert.equal(afterGrace.room.hostId, 'guest1');
   assert.ok(afterGrace.room.members.host1); // still connected until participant TTL
   assert.equal(afterGrace.changed, true);
+  afterGrace.room.members.guest2.lastSeen = T0 + 80000;
 
   const afterTtl = Room.sweepRoom(afterGrace.room, T0 + 20000 + 70000, config);
   assert.equal(afterTtl.room.members.host1, undefined);
   assert.equal(afterTtl.room.members.guest1, undefined);
+  // One member is still present, so the room stays open.
   assert.notEqual(afterTtl.room.playbackStatus, 'ended');
+  assert.ok(afterTtl.room.members.guest2);
 
-  const later = Room.sweepRoom(afterTtl.room, T0 + 10_000_000, config);
-  assert.notEqual(later.room.playbackStatus, 'ended');
+  // When the last member becomes stale, the sweep closes the room.
+  const later = Room.sweepRoom(afterTtl.room, T0 + 20000 + 70000 + 80000, config);
+  // guest2 lastSeen T0+80000 is now 90000ms old (> participantTtlMs 60000).
+  assert.equal(later.room.playbackStatus, 'ended');
+  assert.equal(later.room.endedReason, 'empty');
+  assert.equal(Object.keys(later.room.members).length, 0);
 });
 
-test('empty room stays open and can be joined until the host ends it', () => {
+test('stale sweep closes the room automatically when nobody is left', () => {
   const config = Room.roomConfig({
     emptyTtlMs: 30000,
     participantTtlMs: 10000,
@@ -303,19 +315,17 @@ test('empty room stays open and can be joined until the host ends it', () => {
   room.members.host1.lastSeen = T0;
   const emptied = Room.sweepRoom(room, T0 + 11000, config);
   assert.equal(Object.keys(emptied.room.members).length, 0);
+  assert.equal(emptied.room.playbackStatus, 'ended');
+  assert.equal(emptied.room.endedReason, 'empty');
   assert.ok(emptied.room.emptySince > 0);
-  assert.equal(emptied.room.playbackStatus, 'lobby');
-  const later = Room.sweepRoom(emptied.room, T0 + 5000000, config);
-  assert.equal(later.room.playbackStatus, 'lobby');
 
   const joined = Room.joinRoom(
-    later.room,
+    emptied.room,
     { uid: 'guest1', name: 'Guest One' },
-    { displayName: 'Guest One', now: T0 + 5000001, config }
+    { displayName: 'Guest One', now: T0 + 12000, config }
   );
-  assert.equal(joined.error, undefined);
-  assert.equal(joined.room.hostId, 'guest1');
-  assert.notEqual(joined.room.playbackStatus, 'ended');
+  assert.equal(joined.code, 'ROOM_ENDED');
+  assert.equal(joined.status, 410);
 });
 
 test('chat validates content and reactions toggle per user', () => {
@@ -533,4 +543,52 @@ test('voice records and signals are released on leave, kick, stale sweep and roo
   assert.equal(Object.keys(ended.room.voiceSignals).length, 0);
   const afterEnd = Room.voiceJoin(ended.room, { uid: 'guest2' }, {}, T0 + 20400, cfg);
   assert.equal(afterEnd.code, 'ROOM_ENDED');
+});
+
+test('seekBy is computed from authoritative position, preserves paused state and dedupes', () => {
+  const room = makeRoom();
+  join(room, 'guest1', 'Guest One');
+  const cfg = Room.roomConfig({ maxParticipants: 3 });
+  let r = room;
+  // Start playing, move to ~T0+5000 position.
+  r = Room.applyPlaybackCommand(r, { eventId: 'evt-start-0001', expectedVersion: r.stateVersion, action: 'start' }, { uid: 'host1' }, T0 + 1000).room;
+  // Guest skips forward using seekBy(+10) at T0+6000 => position ~5 + 10 = 15.
+  const fwd = Room.applyPlaybackCommand(r, { eventId: 'evt-seekby-0001', action: 'seekBy', delta: 10 }, { uid: 'guest1' }, T0 + 6000);
+  assert.equal(fwd.error, undefined);
+  assert.equal(fwd.room.playbackStatus, 'playing');
+  assert.ok(Math.abs(fwd.room.positionSeconds - 15) < 0.01);
+  r = fwd.room;
+  // Duplicate eventId does not apply twice or bump version.
+  const v = r.stateVersion;
+  const dup = Room.applyPlaybackCommand(r, { eventId: 'evt-seekby-0001', action: 'seekBy', delta: 10 }, { uid: 'guest1' }, T0 + 6100);
+  assert.equal(dup.duplicate, true);
+  assert.equal(dup.applied, false);
+  assert.equal(dup.room.stateVersion, v);
+  // Second user's concurrent-like skip is applied after the first in order.
+  r = Room.applyPlaybackCommand(r, { eventId: 'evt-seekby-0002', action: 'seekBy', delta: -10 }, { uid: 'host1' }, T0 + 7000);
+  assert.ok(Math.abs(r.room.positionSeconds - (15 + 1 - 10)) < 0.01);
+  assert.equal(r.room.playbackStatus, 'playing');
+  // Pause, then skip: target moves, state stays paused.
+  r = Room.applyPlaybackCommand(r.room, { eventId: 'evt-pause-0001', expectedVersion: r.room.stateVersion, action: 'pause' }, { uid: 'host1' }, T0 + 8000).room;
+  assert.equal(r.playbackStatus, 'paused');
+  const pausedPos = r.positionSeconds;
+  const skipped = Room.applyPlaybackCommand(r, { eventId: 'evt-seekby-0003', action: 'seekBy', delta: 10 }, { uid: 'guest1' }, T0 + 9000);
+  assert.equal(skipped.room.playbackStatus, 'paused');
+  assert.ok(Math.abs(skipped.room.positionSeconds - Math.min(pausedPos + 10, 600)) < 0.01);
+  // Large deltas are clamped to MAX_SEEK_BY_SECONDS and to duration.
+  const skippedPos = skipped.room.positionSeconds;
+  const end = Room.applyPlaybackCommand(skipped.room, { eventId: 'evt-seekby-0004', action: 'seekBy', delta: 120 }, { uid: 'host1' }, T0 + 10000);
+  assert.ok(Math.abs(end.room.positionSeconds - Math.min(skippedPos + Room.MAX_SEEK_BY_SECONDS, 600)) < 0.01);
+  // Host-only mode rejects guest seekBy.
+  const hostOnly = Room.applyPlaybackCommand(end.room, { eventId: 'evt-mode-0001', expectedVersion: end.room.stateVersion, action: 'setControlMode', controlMode: 'host' }, { uid: 'host1' }, T0 + 11000).room;
+  const denied = Room.applyPlaybackCommand(hostOnly, { eventId: 'evt-seekby-0005', action: 'seekBy', delta: 10 }, { uid: 'guest1' }, T0 + 12000);
+  assert.equal(denied.code, 'HOST_ONLY');
+  assert.equal(denied.status, 403);
+  // Non-member rejected.
+  const outsider = Room.applyPlaybackCommand(hostOnly, { eventId: 'evt-seekby-0006', action: 'seekBy', delta: 10 }, { uid: 'stranger' }, T0 + 13000);
+  assert.equal(outsider.code, 'NOT_MEMBER');
+  // Bad delta rejected.
+  const bad = Room.applyPlaybackCommand(hostOnly, { eventId: 'evt-seekby-0007', action: 'seekBy', delta: 0 }, { uid: 'host1' }, T0 + 14000);
+  assert.equal(bad.code, 'BAD_DELTA');
+  void cfg;
 });

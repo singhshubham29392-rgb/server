@@ -1693,6 +1693,12 @@ function renderEmbedFramePage(embedUrl, startSeconds, parentOrigin = '') {
   }
   const srcAttr = escapeHtml(src);
   const originJson = JSON.stringify(embedOrigin).replace(/</g, '\\u003c');
+  const embedKind =
+    embedHost.includes('youtube.com') || embedHost.includes('youtube-nocookie.com')
+      ? 'youtube'
+      : embedHost.includes('vidrift')
+        ? 'vidrift'
+        : 'generic';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -1714,6 +1720,7 @@ body.fills #v{z-index:9999}
   var frame = document.getElementById('v');
   var ORIGIN = ${originJson};
   var START = ${start};
+  var EMBED_KIND = ${JSON.stringify(embedKind)};
   function post(msg) {
     try { if (frame.contentWindow) frame.contentWindow.postMessage(msg, ORIGIN); } catch (_) {}
   }
@@ -1728,6 +1735,36 @@ body.fills #v{z-index:9999}
       }
     } catch (_) {}
   }
+  // Watch Together playback control. Cross-origin embeds can only be driven
+  // through their documented/supported postMessage API; HTML5 direct pages
+  // are controlled by the native layer directly.
+  function sendControl(action, value) {
+    var v = Number(value);
+    if (!isFinite(v)) v = 0;
+    try {
+      if (EMBED_KIND === 'youtube') {
+        if (action === 'play') post({ event: 'command', func: 'playVideo', args: [] });
+        else if (action === 'pause') post({ event: 'command', func: 'pauseVideo', args: [] });
+        else if (action === 'seek') post({ event: 'command', func: 'seekTo', args: [v, true] });
+        else if (action === 'rate') post({ event: 'command', func: 'setPlaybackRate', args: [v] });
+      } else if (EMBED_KIND === 'vidrift') {
+        if (action === 'play') { post({ type: 'vidrift:play' }); post({ type: 'vidrift:resume' }); }
+        else if (action === 'pause') post({ type: 'vidrift:pause' });
+        else if (action === 'seek') post({ type: 'vidrift:resume', currentTime: v });
+        else if (action === 'rate') post({ type: 'vidrift:set-rate', rate: v });
+      }
+    } catch (_) {}
+    try { post({ type: 'netfix:control', action: action, value: v }); } catch (_) {}
+    tellBridge({ event: 'control-ack', action: action, value: v, kind: EMBED_KIND, at: Date.now() });
+  }
+  window.NetFixControl = sendControl;
+  window.addEventListener('message', function(e) {
+    if (!e || e.source !== window) return;
+    var d = e.data;
+    if (d && d.type === 'netfix:control' && typeof d.action === 'string') {
+      sendControl(d.action, d.value);
+    }
+  });
   // The wrapper page itself is ready now. Do not wait for the embed iframe
   // load event: slow third-party scripts inside the embed can delay it for a
   // long time and the app would keep showing its loader.

@@ -13,12 +13,14 @@ export const PLAYBACK_ACTIONS = [
   'play',
   'pause',
   'seek',
+  'seekBy',
   'skipForward',
   'skipBackward',
   'setRate',
   'setControlMode',
 ];
 export const SKIP_SECONDS = 10;
+export const MAX_SEEK_BY_SECONDS = 120;
 export const CHAT_MAX_LENGTH = 300;
 export const CHAT_EMOJIS = ['👍', '❤️', '😂', '🔥', '😮', '😢', '👏'];
 export const MAX_EVENTS = 60;
@@ -285,12 +287,12 @@ export function sweepRoom(room, now, config = roomConfig()) {
 
   const remaining = memberList(room);
   if (remaining.length === 0) {
-    // An empty room stays open. It only ends when the host closes it.
-    if (!room.emptySince) {
-      room.emptySince = now;
-      changed = true;
-    }
-  } else if (room.emptySince) {
+    // Nobody is in the room: close it automatically.
+    room.emptySince = room.emptySince || now;
+    endRoomInternal(room, now, '', 'empty', 'The room closed because everyone left.');
+    return { room, changed: true };
+  }
+  if (room.emptySince) {
     room.emptySince = 0;
     changed = true;
   }
@@ -392,10 +394,13 @@ export function leaveRoom(room, user, { now, config = roomConfig() }) {
   addActivity(room, `${name} left the room.`, now, 'leave');
   const remaining = Object.keys(room.members).length;
   if (remaining === 0) {
-    // The room stays open. The host can rejoin as host, or the next joiner
-    // becomes host when the old host is no longer a member.
-    if (!room.emptySince) room.emptySince = now;
-  } else if (room.hostId === user.uid) {
+    // The last member left: close the room automatically so it cannot be
+    // reused by a new joiner.
+    room.emptySince = room.emptySince || now;
+    endRoomInternal(room, now, user.uid, 'empty', 'The room closed because everyone left.');
+    return { room, left: true, ended: true };
+  }
+  if (room.hostId === user.uid) {
     const next = pickNextHost(room, now, config);
     if (next) {
       room.hostId = next.uid;
@@ -476,7 +481,8 @@ export function applyPlaybackCommand(room, cmd, actor, now) {
   }
 
   const expectedVersion = Number(cmd.expectedVersion);
-  const isRelativeSkip = action === 'skipForward' || action === 'skipBackward';
+  const isRelativeSkip =
+    action === 'skipForward' || action === 'skipBackward' || action === 'seekBy';
   if (!isRelativeSkip) {
     if (!Number.isInteger(expectedVersion) || expectedVersion < 0) {
       return { error: 'expectedVersion is required.', code: 'BAD_VERSION', status: 400 };
@@ -539,15 +545,28 @@ export function applyPlaybackCommand(room, cmd, actor, now) {
       break;
     }
     case 'skipForward':
-    case 'skipBackward': {
-      const delta = action === 'skipForward' ? SKIP_SECONDS : -SKIP_SECONDS;
+    case 'skipBackward':
+    case 'seekBy': {
+      let delta;
+      if (action === 'seekBy') {
+        delta = Number(cmd.delta);
+        if (!Number.isFinite(delta) || delta === 0) {
+          return { error: 'A non-zero delta is required.', code: 'BAD_DELTA', status: 400 };
+        }
+        delta = Math.max(-MAX_SEEK_BY_SECONDS, Math.min(MAX_SEEK_BY_SECONDS, delta));
+      } else {
+        delta = action === 'skipForward' ? SKIP_SECONDS : -SKIP_SECONDS;
+      }
       // Relative skips are always computed from the server's latest
       // authoritative position, never from the sender's local position.
+      // The room transaction serializes commands, so concurrent skips are
+      // applied in server order without overwriting each other.
       position = clampPosition(beforePos + delta, room.durationSeconds);
+      const abs = Math.abs(delta);
       activityText =
-        action === 'skipForward'
-          ? `${name} skipped forward ${SKIP_SECONDS} seconds.`
-          : `${name} skipped back ${SKIP_SECONDS} seconds.`;
+        delta >= 0
+          ? `${name} skipped forward ${abs} seconds.`
+          : `${name} skipped back ${abs} seconds.`;
       break;
     }
     case 'setRate': {
@@ -1068,6 +1087,7 @@ export function buildRoomView(room, uid, now, config = roomConfig()) {
       positionSeconds: Number(room.positionSeconds) || 0,
       playbackRate: clampNumber(room.playbackRate, 0.25, 4, 1),
       updatedAtServer: Number(room.updatedAtServer) || now,
+      serverUpdatedAt: Number(room.updatedAtServer) || now,
       stateVersion: Number(room.stateVersion) || 1,
       lastActorId: room.lastActorId || '',
       controlMode: room.controlMode || 'everyone',
@@ -1146,6 +1166,10 @@ export function roomIsExpiredForCleanup(room, now, config = roomConfig()) {
   if (room.playbackStatus === 'ended') {
     return now - (Number(room.endedAt) || Number(room.updatedAtServer) || 0) > config.endedRetentionMs;
   }
-  // Open rooms stay until the host ends them.
+  // An open room with no members left over from older data is also cleaned up.
+  if (memberList(room).length === 0) {
+    const since = Number(room.emptySince) || Number(room.updatedAtServer) || 0;
+    if (!since || now - since > config.emptyTtlMs) return true;
+  }
   return false;
 }
