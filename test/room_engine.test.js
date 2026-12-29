@@ -386,3 +386,151 @@ test('presence becomes disconnected after offline threshold', () => {
   assert.equal(host.status, 'disconnected');
   assert.equal(guest.online, true);
 });
+
+test('voice join defaults to muted and is limited to room members', () => {
+  const room = makeRoom();
+  const cfg = Room.roomConfig({ maxParticipants: 3 });
+  const guest = Room.joinRoom(room, { uid: 'guest1', name: 'Guest' }, { displayName: 'Guest', now: T0 + 1000, config: cfg });
+  const r = guest.room;
+
+  const joined = Room.voiceJoin(r, { uid: 'guest1' }, { sessionId: 'sess-1' }, T0 + 2000, cfg);
+  assert.equal(joined.voice.muted, true);
+  assert.equal(joined.voice.hasMic, false);
+  assert.equal(joined.voice.sessionId, 'sess-1');
+  assert.equal(Object.keys(joined.room.voice).length, 1);
+
+  const stranger = Room.voiceJoin(joined.room, { uid: 'stranger' }, {}, T0 + 2000, cfg);
+  assert.equal(stranger.code, 'NOT_MEMBER');
+});
+
+test('voice signals are scoped to room member and current session', () => {
+  const room = makeRoom();
+  const cfg = Room.roomConfig({ maxParticipants: 3 });
+  let r = room;
+  for (const [uid, name] of [['guest1', 'Guest One'], ['guest2', 'Guest Two']]) {
+    const j = Room.joinRoom(r, { uid, name }, { displayName: name, now: T0 + 1000, config: cfg });
+    r = j.room;
+  }
+  for (const [uid, sid] of [['host1', 'h1'], ['guest1', 'g1'], ['guest2', 'g2']]) {
+    r = Room.voiceJoin(r, { uid }, { sessionId: sid }, T0 + 2000, cfg).room;
+  }
+  // host offers to guest1, guest2 must never see it
+  const offer = Room.addVoiceSignal(r, { uid: 'host1' }, { to: 'guest1', type: 'offer', sessionId: 'h1', data: { sdp: 'v=0 offer' } }, T0 + 3000, cfg);
+  assert.equal(offer.error, undefined);
+  r = offer.room;
+  const ice = Room.addVoiceSignal(r, { uid: 'host1' }, { to: 'guest1', type: 'ice', sessionId: 'h1', data: { candidate: 'candidate:1', sdpMid: '0', sdpMLineIndex: 0 } }, T0 + 3100, cfg);
+  r = ice.room;
+  const other = Room.voicePoll(r, { uid: 'guest2' }, 0, T0 + 3200, cfg);
+  assert.equal(other.payload.signals.length, 0);
+  const target = Room.voicePoll(r, { uid: 'guest1' }, 0, T0 + 3200, cfg);
+  assert.equal(target.payload.signals.length, 2);
+  assert.equal(target.payload.signals[0].type, 'offer');
+  assert.equal(target.payload.signals[1].data.candidate, 'candidate:1');
+  // cursor filters old signals
+  const after = Room.voicePoll(r, { uid: 'guest1' }, target.payload.cursor, T0 + 3300, cfg);
+  assert.equal(after.payload.signals.length, 0);
+
+  // stale session is rejected and never delivered
+  const stale = Room.addVoiceSignal(r, { uid: 'guest1' }, { to: 'host1', type: 'answer', sessionId: 'old-session', data: { sdp: 'v=0 answer' } }, T0 + 3400, cfg);
+  assert.equal(stale.code, 'STALE_SESSION');
+  // target must be in voice chat and in room
+  const badTarget = Room.addVoiceSignal(r, { uid: 'guest1' }, { to: 'nobody', type: 'offer', sessionId: 'g1', data: { sdp: 'v=0 x' } }, T0 + 3400, cfg);
+  assert.equal(badTarget.code, 'BAD_TARGET');
+  // self-target and unsupported type rejected
+  const self = Room.addVoiceSignal(r, { uid: 'guest1' }, { to: 'guest1', type: 'offer', sessionId: 'g1', data: { sdp: 'v=0 x' } }, T0 + 3400, cfg);
+  assert.equal(self.code, 'BAD_TARGET');
+  const badType = Room.addVoiceSignal(r, { uid: 'guest1' }, { to: 'host1', type: 'recording', sessionId: 'g1', data: {} }, T0 + 3400, cfg);
+  assert.equal(badType.code, 'BAD_SIGNAL');
+});
+
+test('voice force mute is host-only, one way, and clears after rejoin', () => {
+  const room = makeRoom();
+  const cfg = Room.roomConfig({ maxParticipants: 3 });
+  let r = Room.joinRoom(room, { uid: 'guest1', name: 'Guest One' }, { displayName: 'Guest One', now: T0 + 1000, config: cfg }).room;
+  r = Room.voiceJoin(r, { uid: 'host1' }, { sessionId: 'h1', muted: false, hasMic: true }, T0 + 2000, cfg).room;
+  r = Room.voiceJoin(r, { uid: 'guest1' }, { sessionId: 'g1', muted: false, hasMic: true }, T0 + 2000, cfg).room;
+
+  const notHost = Room.voiceForceMute(r, { uid: 'guest1' }, 'host1', T0 + 3000);
+  assert.equal(notHost.code, 'HOST_ONLY');
+
+  const forced = Room.voiceForceMute(r, { uid: 'host1' }, 'guest1', T0 + 3200);
+  assert.equal(forced.error, undefined);
+  assert.equal(forced.voice.muted, true);
+  assert.equal(forced.voice.forceMuted, true);
+  r = forced.room;
+
+  // the muted participant can unmute themselves; the host has no remote unmute
+  assert.equal(typeof Room.voiceHostUnmute, 'undefined');
+  const unmute = Room.voiceUpdate(r, { uid: 'guest1' }, { muted: false, hasMic: true }, T0 + 3300, cfg);
+  assert.equal(unmute.error, undefined);
+  assert.equal(unmute.voice.muted, false);
+  assert.equal(unmute.voice.forceMuted, false);
+  r = unmute.room;
+
+  // host muting again re-applies force mute
+  const forcedAgain = Room.voiceForceMute(r, { uid: 'host1' }, 'guest1', T0 + 3400);
+  assert.equal(forcedAgain.voice.muted, true);
+  assert.equal(forcedAgain.voice.forceMuted, true);
+});
+
+test('voice capacity is capped and free when someone leaves', () => {
+  const room = makeRoom();
+  const cfg = Room.roomConfig({ maxParticipants: 4, voiceMaxMesh: 2 });
+  const r0 = Room.createRoomObject({
+    code: 'VOICE123', mediaId: 'title_1', mediaTitle: 'Test Movie', poster: '', durationSeconds: 600,
+    host: { uid: 'host1' }, displayName: 'Host', now: T0, config: cfg,
+  });
+  let r = r0;
+  for (const uid of ['guest1', 'guest2']) {
+    r = Room.joinRoom(r, { uid, name: uid }, { displayName: uid, now: T0 + 1000, config: cfg }).room;
+  }
+  r = Room.voiceJoin(r, { uid: 'host1' }, { sessionId: 'h1' }, T0 + 2000, cfg).room;
+  r = Room.voiceJoin(r, { uid: 'guest1' }, { sessionId: 'g1' }, T0 + 2000, cfg).room;
+  const full = Room.voiceJoin(r, { uid: 'guest2' }, { sessionId: 'g2' }, T0 + 2100, cfg);
+  assert.equal(full.code, 'VOICE_FULL');
+  assert.equal(full.status, 409);
+  // re-joining while already in voice is allowed
+  const rejoin = Room.voiceJoin(r, { uid: 'host1' }, { sessionId: 'h2' }, T0 + 2200, cfg);
+  assert.equal(rejoin.error, undefined);
+  r = Room.voiceLeave(rejoin.room, { uid: 'guest1' }, T0 + 2300).room;
+  const joined = Room.voiceJoin(r, { uid: 'guest2' }, { sessionId: 'g2' }, T0 + 2400, cfg);
+  assert.equal(joined.error, undefined);
+  assert.equal(joined.voice.muted, true);
+});
+
+test('voice records and signals are released on leave, kick, stale sweep and room end', () => {
+  const room = makeRoom();
+  const cfg = Room.roomConfig({ maxParticipants: 3, voiceStaleMs: 5000, voiceSignalTtlMs: 4000 });
+  let r = Room.joinRoom(room, { uid: 'guest1', name: 'Guest One' }, { displayName: 'Guest One', now: T0 + 1000, config: cfg }).room;
+  r = Room.voiceJoin(r, { uid: 'host1' }, { sessionId: 'h1' }, T0 + 2000, cfg).room;
+  r = Room.voiceJoin(r, { uid: 'guest1' }, { sessionId: 'g1' }, T0 + 2000, cfg).room;
+  r = Room.addVoiceSignal(r, { uid: 'host1' }, { to: 'guest1', type: 'offer', sessionId: 'h1', data: { sdp: 'v=0' } }, T0 + 2500, cfg).room;
+
+  // kicked participant loses voice presence and pending signals
+  r = Room.kickMember(r, { uid: 'host1', name: 'Host' }, 'guest1', T0 + 3000).room;
+  assert.equal(r.voice.guest1, undefined);
+  assert.equal(Object.keys(r.voiceSignals).length, 0);
+  const kickedPoll = Room.voicePoll(r, { uid: 'guest1' }, 0, T0 + 3100, cfg);
+  assert.equal(kickedPoll.code, 'REMOVED');
+
+  // stale voice records are swept; a later poll refreshes the poller
+  r = Room.joinRoom(r, { uid: 'guest2', name: 'Guest Two' }, { displayName: 'Guest Two', now: T0 + 3200, config: cfg }).room;
+  r = Room.voiceJoin(r, { uid: 'guest2' }, { sessionId: 'g2' }, T0 + 3300, cfg).room;
+  r = Room.voicePoll(r, { uid: 'guest2' }, 0, T0 + 4500, cfg).room;
+  r = Room.sweepRoom(r, T0 + 8500, cfg).room;
+  assert.ok(r.voice.guest2);
+  assert.equal(r.voice.host1, undefined);
+  r = Room.voicePoll(r, { uid: 'guest2' }, 0, T0 + 8600, cfg).room;
+  r = Room.sweepRoom(r, T0 + 20000, cfg).room;
+  assert.equal(r.voice.guest2, undefined);
+
+  // room end drops all voice state
+  r = Room.voiceJoin(r, { uid: 'host1' }, { sessionId: 'h2' }, T0 + 20100, cfg).room;
+  r = Room.voiceJoin(r, { uid: 'guest2' }, { sessionId: 'g3' }, T0 + 20200, cfg).room;
+  const ended = Room.endRoomByHost(r, { uid: 'host1' }, T0 + 20300, cfg);
+  assert.equal(ended.room.playbackStatus, 'ended');
+  assert.equal(Object.keys(ended.room.voice).length, 0);
+  assert.equal(Object.keys(ended.room.voiceSignals).length, 0);
+  const afterEnd = Room.voiceJoin(ended.room, { uid: 'guest2' }, {}, T0 + 20400, cfg);
+  assert.equal(afterEnd.code, 'ROOM_ENDED');
+});

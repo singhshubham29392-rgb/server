@@ -25,6 +25,9 @@ export const MAX_EVENTS = 60;
 export const MAX_CHAT = 80;
 export const MAX_ACTIVITY = 80;
 export const MAX_SEEN_EVENTS = 250;
+export const VOICE_SIGNAL_TYPES = ['offer', 'answer', 'ice', 'hello', 'renegotiate'];
+export const MAX_VOICE_SIGNALS = 300;
+export const VOICE_SDP_MAX = 20000;
 
 export const DEFAULT_ROOM_CONFIG = {
   maxParticipants: Number(process.env.ROOM_MAX_PARTICIPANTS) || 10,
@@ -35,6 +38,9 @@ export const DEFAULT_ROOM_CONFIG = {
   participantTtlMs: Number(process.env.ROOM_PARTICIPANT_TTL_MS) || 60000,
   pauseOnBufferTimeoutSec: Number(process.env.ROOM_BUFFER_TIMEOUT_SEC) || 10,
   endedRetentionMs: Number(process.env.ROOM_ENDED_RETENTION_MS) || 60 * 60 * 1000,
+  voiceMaxMesh: Number(process.env.ROOM_VOICE_MAX_MESH) || 4,
+  voiceStaleMs: Number(process.env.ROOM_VOICE_STALE_MS) || 20000,
+  voiceSignalTtlMs: Number(process.env.ROOM_VOICE_SIGNAL_TTL_MS) || 45000,
 };
 
 export function roomConfig(overrides = {}) {
@@ -242,6 +248,10 @@ export function createRoomObject({
     chat: {},
     activity: {},
     seenEvents: {},
+    voiceSeq: 0,
+    voice: {},
+    voiceSignals: {},
+    voiceMaxMesh: clampNumber(config.voiceMaxMesh, 2, 10, 4),
   };
   addActivity(room, `${name} created the room.`, now, 'join');
   return room;
@@ -251,6 +261,8 @@ export function sweepRoom(room, now, config = roomConfig()) {
   let changed = false;
 
   if (!room || room.playbackStatus === 'ended') return { room, changed };
+
+  if (sweepVoice(room, now, config)) changed = true;
 
   const members = room.members || {};
   for (const uid of Object.keys(members)) {
@@ -308,6 +320,8 @@ function endRoomInternal(room, now, actorId, reason, activityText) {
   room.endedBy = actorId || '';
   room.endedReason = reason || 'ended';
   room.pauseReason = '';
+  room.voice = {};
+  room.voiceSignals = {};
   addActivity(room, activityText || 'The room ended.', now, 'end');
   bump(room, now, actorId);
 }
@@ -374,6 +388,7 @@ export function leaveRoom(room, user, { now, config = roomConfig() }) {
   if (!member) return { room, left: false };
   const name = member.name || user.name || 'Viewer';
   delete room.members[user.uid];
+  deleteVoiceRecord(room, user.uid);
   addActivity(room, `${name} left the room.`, now, 'leave');
   const remaining = Object.keys(room.members).length;
   if (remaining === 0) {
@@ -665,6 +680,7 @@ export function kickMember(room, actor, targetUid, now) {
   const target = room.members?.[targetUid];
   if (!target) return { error: 'Participant not found.', code: 'NOT_FOUND', status: 404 };
   delete room.members[targetUid];
+  deleteVoiceRecord(room, targetUid);
   room.removed = room.removed || {};
   room.removed[targetUid] = now;
   addActivity(room, `${membership.member.name} removed ${target.name || 'a participant'}.`, now, 'host');
@@ -784,6 +800,232 @@ export function publicChatMessage(message, uid) {
     text: message.text,
     ts: message.ts,
     reactions,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Voice chat (WebRTC signaling + presence). Media flows peer-to-peer or via
+// the configured TURN relay; the server only stores small signaling messages.
+// ---------------------------------------------------------------------------
+
+function cleanSessionId(raw) {
+  return String(raw || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
+}
+
+function removeVoiceSignalsFor(room, uid) {
+  const signals = room.voiceSignals || {};
+  for (const key of Object.keys(signals)) {
+    const signal = signals[key];
+    if (signal && (signal.from === uid || signal.to === uid)) {
+      delete signals[key];
+    }
+  }
+}
+
+function deleteVoiceRecord(room, uid) {
+  if (room.voice && room.voice[uid]) delete room.voice[uid];
+  removeVoiceSignalsFor(room, uid);
+}
+
+function sweepVoice(room, now, config) {
+  if (!room) return false;
+  let changed = false;
+  const voice = room.voice && typeof room.voice === 'object' ? room.voice : {};
+  for (const uid of Object.keys(voice)) {
+    const rec = voice[uid];
+    if (!rec || now - (Number(rec.lastSeen) || 0) > config.voiceStaleMs) {
+      delete voice[uid];
+      removeVoiceSignalsFor(room, uid);
+      changed = true;
+    }
+  }
+  const signals = room.voiceSignals && typeof room.voiceSignals === 'object' ? room.voiceSignals : {};
+  for (const key of Object.keys(signals)) {
+    const signal = signals[key];
+    if (!signal || now - (Number(signal.ts) || 0) > config.voiceSignalTtlMs) {
+      delete signals[key];
+      changed = true;
+    }
+  }
+  if (Object.keys(signals).length > MAX_VOICE_SIGNALS) {
+    trimObjectBySeq(signals, MAX_VOICE_SIGNALS);
+    changed = true;
+  }
+  return changed;
+}
+
+function voiceFullError(room, config) {
+  const max = clampNumber(room.voiceMaxMesh || config.voiceMaxMesh, 2, 10, 4);
+  return { error: `Voice chat is full (${max} people). Movie sync still works.`, code: 'VOICE_FULL', status: 409, maxMesh: max };
+}
+
+export function voiceJoin(room, actor, patch, now, config = roomConfig()) {
+  const membership = ensureMember(room, actor.uid);
+  if (membership.error) return membership;
+  if (room.playbackStatus === 'ended') {
+    return { error: 'This room has ended.', code: 'ROOM_ENDED', status: 410 };
+  }
+  room.voice = room.voice && typeof room.voice === 'object' ? room.voice : {};
+  room.voiceSignals = room.voiceSignals && typeof room.voiceSignals === 'object' ? room.voiceSignals : {};
+  sweepVoice(room, now, config);
+  const existing = room.voice[actor.uid];
+  const max = clampNumber(room.voiceMaxMesh || config.voiceMaxMesh, 2, 10, 4);
+  if (!existing && Object.keys(room.voice).length >= max) {
+    return voiceFullError(room, config);
+  }
+  const forceMuted = existing?.forceMuted === true;
+  const muted = patch?.muted !== false || forceMuted;
+  const record = {
+    uid: actor.uid,
+    muted,
+    hasMic: patch?.hasMic === true,
+    forceMuted,
+    sessionId: cleanSessionId(patch?.sessionId) || existing?.sessionId || generateEventId(),
+    joinedAt: Number(existing?.joinedAt) || now,
+    lastSeen: now,
+  };
+  room.voice[actor.uid] = record;
+  return { room, voice: record };
+}
+
+export function voiceUpdate(room, actor, patch, now, config = roomConfig()) {
+  const membership = ensureMember(room, actor.uid);
+  if (membership.error) return membership;
+  if (room.playbackStatus === 'ended') {
+    return { error: 'This room has ended.', code: 'ROOM_ENDED', status: 410 };
+  }
+  sweepVoice(room, now, config);
+  const rec = room.voice?.[actor.uid];
+  if (!rec) return { error: 'You are not in voice chat.', code: 'NOT_IN_VOICE', status: 409 };
+  // The host can force-mute a participant, but only the participant can
+  // unmute their own mic. There is no host endpoint that sets muted=false.
+  if (typeof patch?.hasMic === 'boolean') rec.hasMic = patch.hasMic;
+  if (typeof patch?.muted === 'boolean') {
+    rec.muted = patch.muted;
+    if (patch.muted === false) rec.forceMuted = false;
+  }
+  const sid = cleanSessionId(patch?.sessionId);
+  if (sid) rec.sessionId = sid;
+  rec.lastSeen = now;
+  return { room, voice: rec };
+}
+
+export function voiceLeave(room, actor, now) {
+  const membership = ensureMember(room, actor.uid);
+  if (membership.error) return membership;
+  if (!room.voice?.[actor.uid]) return { room, left: false };
+  deleteVoiceRecord(room, actor.uid);
+  return { room, left: true };
+}
+
+export function addVoiceSignal(room, actor, msg, now, config = roomConfig()) {
+  const membership = ensureMember(room, actor.uid);
+  if (membership.error) return membership;
+  if (room.playbackStatus === 'ended') {
+    return { error: 'This room has ended.', code: 'ROOM_ENDED', status: 410 };
+  }
+  sweepVoice(room, now, config);
+  const rec = room.voice?.[actor.uid];
+  if (!rec) return { error: 'Join voice chat first.', code: 'NOT_IN_VOICE', status: 409 };
+  const to = String(msg?.to || '').slice(0, 160);
+  if (!to || to === actor.uid) {
+    return { error: 'Invalid voice target.', code: 'BAD_TARGET', status: 400 };
+  }
+  if (!room.members?.[to] || !room.voice?.[to]) {
+    return { error: 'Voice target is not in voice chat.', code: 'BAD_TARGET', status: 400 };
+  }
+  const type = String(msg?.type || '');
+  if (!VOICE_SIGNAL_TYPES.includes(type)) {
+    return { error: 'Unsupported voice signal.', code: 'BAD_SIGNAL', status: 400 };
+  }
+  const sessionId = cleanSessionId(msg?.sessionId);
+  if (!sessionId || sessionId !== rec.sessionId) {
+    return { error: 'Voice session is out of date.', code: 'STALE_SESSION', status: 409 };
+  }
+  let data = null;
+  if (type === 'offer' || type === 'answer') {
+    const sdp = String(msg?.data?.sdp ?? msg?.data ?? '');
+    if (!sdp || sdp.length > VOICE_SDP_MAX) {
+      return { error: 'Invalid session description.', code: 'BAD_SIGNAL', status: 400 };
+    }
+    data = { sdp };
+  } else if (type === 'ice') {
+    const c = msg?.data && typeof msg.data === 'object' ? msg.data : {};
+    const candidate = String(c.candidate || '').slice(0, 1000);
+    if (!candidate) {
+      return { error: 'Invalid ICE candidate.', code: 'BAD_SIGNAL', status: 400 };
+    }
+    data = {
+      candidate,
+      sdpMid: c.sdpMid != null ? String(c.sdpMid).slice(0, 64) : null,
+      sdpMLineIndex: Number.isFinite(Number(c.sdpMLineIndex)) ? Number(c.sdpMLineIndex) : 0,
+      usernameFragment: c.usernameFragment != null ? String(c.usernameFragment).slice(0, 128) : null,
+    };
+  }
+  const seq = (Number(room.voiceSeq) || 0) + 1;
+  room.voiceSeq = seq;
+  room.voiceSignals = room.voiceSignals && typeof room.voiceSignals === 'object' ? room.voiceSignals : {};
+  const signal = { seq, from: actor.uid, to, type, sessionId, data, ts: now };
+  room.voiceSignals[seq] = signal;
+  trimObjectBySeq(room.voiceSignals, MAX_VOICE_SIGNALS);
+  return { room, signal };
+}
+
+export function voiceForceMute(room, actor, targetUid, now) {
+  const membership = ensureMember(room, actor.uid);
+  if (membership.error) return membership;
+  if (room.playbackStatus === 'ended') {
+    return { error: 'This room has ended.', code: 'ROOM_ENDED', status: 410 };
+  }
+  if (actor.uid !== room.hostId) {
+    return { error: 'Only the host can mute participants.', code: 'HOST_ONLY', status: 403 };
+  }
+  const rec = room.voice?.[targetUid];
+  if (!rec) {
+    return { error: 'Participant is not in voice chat.', code: 'NOT_IN_VOICE', status: 409 };
+  }
+  rec.forceMuted = true;
+  rec.muted = true;
+  const actorName = membership.member.name || 'Host';
+  const targetName = room.members?.[targetUid]?.name || 'a participant';
+  addActivity(room, `${actorName} muted ${targetName}'s mic.`, now, 'host');
+  bump(room, now, actor.uid);
+  return { room, voice: rec };
+}
+
+export function voicePoll(room, actor, sinceSeq, now, config = roomConfig()) {
+  const membership = ensureMember(room, actor.uid);
+  if (membership.error) return membership;
+  if (room.playbackStatus === 'ended') {
+    return { error: 'This room has ended.', code: 'ROOM_ENDED', status: 410 };
+  }
+  room.voice = room.voice && typeof room.voice === 'object' ? room.voice : {};
+  room.voiceSignals = room.voiceSignals && typeof room.voiceSignals === 'object' ? room.voiceSignals : {};
+  sweepVoice(room, now, config);
+  const me = room.voice[actor.uid];
+  if (me) me.lastSeen = now;
+  const since = Number(sinceSeq) || 0;
+  const signals = Object.values(room.voiceSignals)
+    .filter((s) => s && s.to === actor.uid && Number(s.seq) > since)
+    .sort((a, b) => a.seq - b.seq)
+    .slice(-120);
+  const participants = Object.values(room.voice).map((r) => ({
+    uid: r.uid,
+    muted: !!r.muted,
+    hasMic: !!r.hasMic,
+    forceMuted: !!r.forceMuted,
+    sessionId: r.sessionId || '',
+    joinedAt: Number(r.joinedAt) || 0,
+  }));
+  return {
+    room,
+    payload: {
+      serverNow: now,
+      cursor: Number(room.voiceSeq) || 0,
+      participants,
+      signals,
+      maxMesh: clampNumber(room.voiceMaxMesh || config.voiceMaxMesh, 2, 10, 4),
+    },
   };
 }
 

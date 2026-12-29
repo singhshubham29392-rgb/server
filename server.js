@@ -3947,6 +3947,165 @@ app.post('/rooms/:code/react', async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Watch Together voice chat signaling
+//
+// The app uses a mesh of WebRTC peer connections. Signaling messages (SDP and
+// ICE only, never audio) are stored briefly in the room and polled by the
+// intended participant. TURN credentials are short-lived HMAC credentials
+// derived from TURN_SECRET on the server; no static TURN password is shipped
+// in the app.
+// ---------------------------------------------------------------------------
+
+function iceServersFor(uid) {
+  const stunUrls = String(process.env.STUN_URLS || 'stun:stun.l.google.com:19302,stun:global.stun.twilio.com:3478')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const turnUrls = String(process.env.TURN_URLS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const secret = String(process.env.TURN_SECRET || '');
+  const iceServers = stunUrls.length > 0 ? [{ urls: stunUrls }] : [];
+  let turnConfigured = false;
+  let ttl = 600;
+  if (turnUrls.length > 0 && secret) {
+    ttl = Math.max(60, Math.min(3600, Number(process.env.TURN_TTL_SECONDS) || 600));
+    const expiry = Math.floor(Date.now() / 1000) + ttl;
+    const username = `${expiry}:${uid}`;
+    const credential = crypto.createHmac('sha1', secret).update(username).digest('base64');
+    iceServers.push({ urls: turnUrls, username, credential });
+    turnConfigured = true;
+  }
+  return { iceServers, turnConfigured, ttl };
+}
+
+app.post('/rooms/:code/voice/join', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    if (!(await rateLimit(uid, 'voice_join', 30, 60 * 1000))) {
+      return res.status(429).json({ error: 'Too many voice join attempts.', code: 'RATE_LIMIT' });
+    }
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const result = await withRoom(code, (room, now) =>
+      Room.voiceJoin(room, { uid }, req.body || {}, now, ROOM_CONFIG)
+    );
+    if (result.error) {
+      return res.status(result.status || 400).json({ error: result.error, code: result.code, maxMesh: result.maxMesh });
+    }
+    const ice = iceServersFor(uid);
+    res.json({ ok: true, voice: result.voice, ...ice });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.post('/rooms/:code/voice/state', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    if (!(await rateLimit(uid, 'voice_state', 160, 10 * 1000))) {
+      return res.status(429).json({ error: 'Too many voice updates.', code: 'RATE_LIMIT' });
+    }
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const result = await withRoom(code, (room, now) =>
+      Room.voiceUpdate(room, { uid }, req.body || {}, now, ROOM_CONFIG)
+    );
+    if (result.error) {
+      return res.status(result.status || 400).json({ error: result.error, code: result.code });
+    }
+    res.json({ ok: true, voice: result.voice });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.post('/rooms/:code/voice/leave', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const result = await withRoom(code, (room, now) => Room.voiceLeave(room, { uid }, now));
+    if (result.error && result.code !== 'NOT_MEMBER' && result.code !== 'REMOVED') {
+      return res.status(result.status || 400).json({ error: result.error, code: result.code });
+    }
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.post('/rooms/:code/voice/signal', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    if (!(await rateLimit(uid, 'voice_signal', 180, 10 * 1000))) {
+      return res.status(429).json({ error: 'Too many voice signaling messages.', code: 'RATE_LIMIT' });
+    }
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const result = await withRoom(code, (room, now) =>
+      Room.addVoiceSignal(room, { uid }, req.body || {}, now, ROOM_CONFIG)
+    );
+    if (result.error) {
+      return res.status(result.status || 400).json({ error: result.error, code: result.code });
+    }
+    res.json({ ok: true, seq: result.signal.seq });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.post('/rooms/:code/voice/mute', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const targetUid = String(req.body?.uid || '').slice(0, 160);
+    const result = await withRoom(code, (room, now) =>
+      Room.voiceForceMute(room, { uid }, targetUid, now)
+    );
+    if (result.error) {
+      return res.status(result.status || 400).json({ error: result.error, code: result.code });
+    }
+    res.json({ ok: true, voice: result.voice });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.get('/rooms/:code/voice', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const since = Number(req.query.since) || 0;
+    const result = await withRoom(code, (room, now) =>
+      Room.voicePoll(room, { uid }, since, now, ROOM_CONFIG)
+    );
+    if (result.error) {
+      return res.status(result.status || 400).json({ error: result.error, code: result.code });
+    }
+    const ice = iceServersFor(uid);
+    res.json({ ...result.payload, ...ice });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
 app.use('/admin', async (req, res, next) => (req.user.admin ? next() : res.status(403).json({ error: 'Admin only' })));
 
 app.get('/admin/settings', async (_, res) => res.json(await cfg()));

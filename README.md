@@ -34,6 +34,13 @@ Add these Vercel Environment Variables for Production and Preview as needed:
 - `ADMIN_EMAIL`: `singhshubham29392@gmail.com`
 - `IMPORT_ON_START`: `0`
 - `CORS_ORIGIN`: `*` for the native mobile client
+- `STUN_URLS` (optional): comma-separated STUN URLs for Watch Together voice (default Google/Twilio STUN)
+- `TURN_URLS` (optional, required for voice across strict NAT/mobile networks): comma-separated TURN URLs, e.g. `turn:turn.example.com:3478?transport=udp,turns:turn.example.com:5349?transport=tcp`
+- `TURN_SECRET` (optional, required with `TURN_URLS`): TURN static-auth-secret used to mint short-lived HMAC credentials
+- `TURN_TTL_SECONDS` (optional): lifetime of issued TURN credentials, default 600 (60-3600)
+- `ROOM_VOICE_MAX_MESH` (optional): max people in room voice chat with the WebRTC mesh, default 4 (2-10)
+- `ROOM_VOICE_STALE_MS` (optional): drop voice presence when a client stops polling, default 20000
+- `ROOM_VOICE_SIGNAL_TTL_MS` (optional): signaling message TTL, default 45000
 - `PUBLIC_BASE_URL` (optional): forces the public origin used in `frameUrl`, e.g.
   `https://server-beta-rose.vercel.app`
 
@@ -124,4 +131,80 @@ and title access are enforced server-side. Rate limits use
 
 ```bash
 npm test    # room_engine tests + live route tests
+
+### Voice chat signaling (Watch Together)
+
+The Flutter app uses `flutter_webrtc` and a small WebRTC **mesh**: each voice
+participant opens one `RTCPeerConnection` to every other voice participant.
+Audio never goes through this backend. The backend only stores voice presence
+(`rooms/<CODE>/voice/<uid>`) and short-lived SDP/ICE messages
+(`rooms/<CODE>/voiceSignals/<seq>`, TTL 45s) in the same room transaction.
+No audio is recorded or stored.
+
+Voice endpoints (Bearer Firebase ID token required, room member only):
+
+- `POST /rooms/:code/voice/join` - join voice (`sessionId`, `muted`, `hasMic`).
+  Defaults to muted. Returns short-lived ICE servers. `409 VOICE_FULL` when
+  `ROOM_VOICE_MAX_MESH` voice slots are used (movie sync keeps working).
+- `POST /rooms/:code/voice/state` - update `muted` / `hasMic` / `sessionId`.
+- `POST /rooms/:code/voice/leave` - leave voice (called on leave, background,
+  kick, room end).
+- `POST /rooms/:code/voice/signal` - send `offer`, `answer`, `ice`, `hello` or
+  `renegotiate` to `to` (one room member, must be in voice). `sessionId` must
+  match the sender's current voice session, so stale sessions are rejected with
+  `409 STALE_SESSION`. SDP max 20 KB, ICE candidate max 1 KB, 300 signals per
+  room max.
+- `GET /rooms/:code/voice?since=<cursor>` - voice roster + signals addressed to
+  you (cursor based, multi-member isolation), ICE servers and `turnConfigured`.
+  Also refreshes your voice heartbeat. Rate limited per user.
+- `POST /rooms/:code/voice/mute` - host-only force mute of a participant
+  (`uid`). There is no host unmute endpoint: only the participant can unmute
+  from their device.
+
+Kick, room leave, room end, voice leave and stale-heartbeat sweep delete the
+voice record and its pending signals, so removed participants lose signaling
+and media access. Client rules: mic capture needs `RECORD_AUDIO` permission and
+consent (join muted by default, lazy mic on first unmute), no camera permission,
+movie audio is never captured or mixed into WebRTC, and the mic and peer
+connections are released on background, leave, kick or room end.
+
+TURN setup (production):
+
+1. Run coturn (or any TURN service that supports REST short-lived credentials)
+   reachable from the public internet, e.g. on a small VPS with a public IP and
+   `listening-port=3478`, `tls-listening-port=5349`, `static-auth-secret=<long secret>`,
+   `use-auth-secret`, `realm=netfix.example.com`. Open UDP/TCP 3478 and TCP 5349.
+2. Set the Vercel env vars `TURN_URLS=turn:<host>:3478?transport=udp,turns:<host>:5349?transport=tcp`
+   and `TURN_SECRET=<same secret>`, then redeploy. Never put the secret in the app.
+3. The backend mints `username=<expiry>:<uid>` and
+   `credential=base64(HMAC-SHA1(TURN_SECRET, username))`; the app fetches them
+   from `/voice/join` and `/voice` and they expire after `TURN_TTL_SECONDS`.
+
+Infrastructure limits and cost:
+
+- **Mesh is only for small rooms.** Every participant uploads one audio stream
+  per peer: total upload is roughly `(N-1) x ~40-64 kbps` (N=4 ~0.2 Mbps,
+  N=10 ~0.5 Mbps upload per phone) and the phone holds `N-1` peer connections.
+  `ROOM_VOICE_MAX_MESH` defaults to 4 and caps voice slots to keep phones and
+  mobile upload stable. Above that, users still watch in sync but get
+  `VOICE_FULL`. For reliable 10-person voice use an SFU (e.g. LiveKit Cloud,
+  Agora, Daily, mediasoup/Janus on a VPS); it needs its own server/service and
+  credentials and is not included here.
+- **Signaling polling cost.** Each voice participant polls `/voice` about every
+  0.7s and room state every 1.2s. Vercel serverless + RTDB transactions are
+  billed per invocation, read and write, so a 10-person 1-hour room is a few
+  tens of thousands of invocations. This is not unlimited free infrastructure.
+- **TURN bandwidth.** When peers cannot connect directly, all voice audio
+  relays through TURN (~40-64 kbps up + down per listener). A small room on a
+  cheap VPS is usually fine; 10-person rooms need a paid TURN/SFU plan. There is
+  no TURN server or credential included in this repository; without
+  `TURN_URLS`/`TURN_SECRET` the app uses STUN only and voice may fail on
+  symmetric NAT / carrier networks.
+- **iOS.** The Flutter project currently has no `ios/` folder, so iOS
+  `Info.plist` (`NSMicrophoneUsageDescription`) and audio-session settings are
+  not applied or tested. Android is the supported platform here.
+- **Not verifiable in CI.** Real-device, two-network voice verification
+  (mic mute/unmute, seek + voice, permission denial, headset/Bluetooth change,
+  reconnect, room end) must be done on two physical devices with the deployed
+  backend and TURN configured.
 ```
