@@ -1,0 +1,370 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as Room from '../room_engine.js';
+
+const T0 = 1_800_000_000_000;
+
+function makeRoom(overrides = {}) {
+  return Room.createRoomObject({
+    code: 'ABCDEFGH',
+    mediaId: 'title_1',
+    mediaTitle: 'Test Movie',
+    poster: 'https://example.com/p.jpg',
+    durationSeconds: 600,
+    host: { uid: 'host1' },
+    displayName: 'Host User',
+    now: T0,
+    config: Room.roomConfig({ maxParticipants: 3 }),
+    ...overrides,
+  });
+}
+
+function join(room, uid, name, now = T0 + 1000) {
+  return Room.joinRoom(
+    room,
+    { uid, name },
+    { displayName: name, now, config: Room.roomConfig({ maxParticipants: 3 }) }
+  );
+}
+
+function cmd(room, uid, action, extra = {}, now = T0 + 5000) {
+  return Room.applyPlaybackCommand(
+    room,
+    {
+      eventId: Room.generateEventId(),
+      expectedVersion: room.stateVersion,
+      action,
+      ...extra,
+    },
+    { uid },
+    now
+  );
+}
+
+test('room codes are 8 chars from the safe alphabet and validate', () => {
+  for (let i = 0; i < 50; i++) {
+    const code = Room.generateRoomCode();
+    assert.equal(code.length, 8);
+    assert.ok(Room.isValidRoomCode(code));
+  }
+  assert.ok(Room.isValidRoomCode('abcdefgh'.toUpperCase()));
+  assert.ok(!Room.isValidRoomCode('ABC'));
+  assert.ok(!Room.isValidRoomCode('00000000'));
+});
+
+test('createRoomObject sets defaults and initial state', () => {
+  const room = makeRoom();
+  assert.equal(room.playbackStatus, 'lobby');
+  assert.equal(room.positionSeconds, 0);
+  assert.equal(room.playbackRate, 1);
+  assert.equal(room.controlMode, 'everyone');
+  assert.equal(room.maxParticipants, 3);
+  assert.equal(room.stateVersion, 1);
+  assert.equal(room.hostId, 'host1');
+  assert.equal(room.members.host1.name, 'Host User');
+  assert.equal(room.members.host1.status, 'loading');
+  assert.ok(room.expiresAt > T0);
+});
+
+test('currentPosition advances only while playing', () => {
+  const room = makeRoom();
+  room.playbackStatus = 'playing';
+  room.positionSeconds = 100;
+  room.playbackRate = 1.5;
+  room.updatedAtServer = T0;
+  assert.equal(Room.currentPosition(room, T0 + 10_000), 115);
+  room.playbackStatus = 'paused';
+  assert.equal(Room.currentPosition(room, T0 + 60_000), 100);
+});
+
+test('start, pause and play are synchronized with versions', () => {
+  const room = makeRoom();
+  const started = cmd(room, 'host1', 'start', {}, T0 + 1000);
+  assert.equal(started.error, undefined);
+  assert.equal(started.room.playbackStatus, 'playing');
+  assert.equal(started.room.stateVersion, 2);
+  assert.equal(started.event.action, 'start');
+
+  const paused = cmd(started.room, 'host1', 'pause', {}, T0 + 11_000);
+  assert.equal(paused.room.playbackStatus, 'paused');
+  assert.equal(paused.room.positionSeconds, 10);
+  assert.equal(paused.room.pauseReason, 'user');
+  assert.equal(paused.room.stateVersion, 3);
+
+  const resumed = cmd(paused.room, 'host1', 'play', {}, T0 + 21_000);
+  assert.equal(resumed.room.playbackStatus, 'playing');
+  assert.equal(resumed.room.positionSeconds, 10);
+  assert.equal(resumed.room.pauseReason, '');
+  assert.equal(resumed.room.stateVersion, 4);
+});
+
+test('seek is clamped and skip uses the authoritative server position', () => {
+  const room = makeRoom();
+  cmd(room, 'host1', 'start', {}, T0);
+  const unit = { room };
+
+  const seekFar = cmd(unit.room, 'host1', 'seek', { position: 99999 }, T0 + 1000);
+  assert.equal(seekFar.room.positionSeconds, 600);
+
+  const seekNeg = cmd(seekFar.room, 'host1', 'seek', { position: -50 }, T0 + 2000);
+  assert.equal(seekNeg.room.positionSeconds, 0);
+
+  // Play 20 seconds from 0, then a stale +10 skip must still use server's 20s.
+  const stale = Room.applyPlaybackCommand(
+    seekNeg.room,
+    {
+      eventId: Room.generateEventId(),
+      expectedVersion: 1, // stale on purpose
+      action: 'skipForward',
+    },
+    { uid: 'host1' },
+    T0 + 22_000
+  );
+  assert.equal(stale.error, undefined);
+  assert.equal(stale.room.positionSeconds, 30);
+  assert.equal(stale.room.playbackStatus, 'playing');
+
+  const back = cmd(stale.room, 'host1', 'skipBackward', {}, T0 + 23_000);
+  assert.equal(back.room.positionSeconds, 21);
+});
+
+test('duplicate event ids are ignored and do not bump the version', () => {
+  const room = makeRoom();
+  const started = cmd(room, 'host1', 'start', { eventId: 'event-12345678' }, T0);
+  const version = started.room.stateVersion;
+  const duplicate = Room.applyPlaybackCommand(
+    started.room,
+    { eventId: 'event-12345678', expectedVersion: version, action: 'pause' },
+    { uid: 'host1' },
+    T0 + 2000
+  );
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(duplicate.room.playbackStatus, 'playing');
+  assert.equal(duplicate.room.stateVersion, version);
+});
+
+test('stale absolute commands are rejected; host-only mode rejects non-host', () => {
+  const room = makeRoom();
+  join(room, 'guest1', 'Guest User');
+  cmd(room, 'host1', 'start', {}, T0 + 2000);
+  const version = room.stateVersion;
+
+  const stale = Room.applyPlaybackCommand(
+    room,
+    { eventId: 'event-stale-123', expectedVersion: version - 1, action: 'pause' },
+    { uid: 'guest1' },
+    T0 + 3000
+  );
+  assert.equal(stale.code, 'STALE_STATE');
+  assert.equal(stale.status, 409);
+
+  // Everyone can control by default.
+  const guestPause = cmd(room, 'guest1', 'pause', {}, T0 + 4000);
+  assert.equal(guestPause.room.playbackStatus, 'paused');
+
+  // Host switches to host-only.
+  const hostOnly = cmd(room, 'host1', 'setControlMode', { controlMode: 'host' }, T0 + 5000);
+  assert.equal(hostOnly.room.controlMode, 'host');
+
+  const denied = cmd(hostOnly.room, 'guest1', 'play', {}, T0 + 6000);
+  assert.equal(denied.code, 'HOST_ONLY');
+  assert.equal(denied.status, 403);
+
+  const hostPlay = cmd(hostOnly.room, 'host1', 'play', {}, T0 + 6000);
+  assert.equal(hostPlay.room.playbackStatus, 'playing');
+
+  // Non-host cannot change the mode.
+  const modeDenied = cmd(hostPlay.room, 'guest1', 'setControlMode', { controlMode: 'everyone' }, T0 + 7000);
+  assert.equal(modeDenied.code, 'HOST_ONLY');
+});
+
+test('playback rate changes are validated and keep position continuous', () => {
+  const room = makeRoom();
+  cmd(room, 'host1', 'start', {}, T0);
+  const bad = cmd(room, 'host1', 'setRate', { rate: 3.5 }, T0 + 5000);
+  assert.equal(bad.code, 'BAD_RATE');
+  const good = cmd(room, 'host1', 'setRate', { rate: 1.5 }, T0 + 5000);
+  assert.equal(good.room.playbackRate, 1.5);
+  assert.equal(good.room.positionSeconds, 5);
+});
+
+test('join validates locked, full, ended and removed rooms', () => {
+  const room = makeRoom();
+  join(room, 'guest1', 'Guest One');
+  join(room, 'guest2', 'Guest Two');
+  const full = join(room, 'guest3', 'Guest Three');
+  assert.equal(full.code, 'ROOM_FULL');
+  assert.equal(full.status, 409);
+
+  room.locked = true;
+  const locked = join(room, 'guest4', 'Guest Four');
+  assert.equal(locked.code, 'ROOM_LOCKED');
+  assert.equal(locked.status, 423);
+  room.locked = false;
+
+  const kick = Room.kickMember(room, { uid: 'host1' }, 'guest1', T0 + 5000);
+  assert.equal(kick.error, undefined);
+  const removedJoin = join(room, 'guest1', 'Guest One', T0 + 6000);
+  assert.equal(removedJoin.code, 'REMOVED');
+
+  const ended = Room.endRoomByHost(room, { uid: 'host1' }, T0 + 7000);
+  assert.equal(ended.room.playbackStatus, 'ended');
+  const joinEnded = join(ended.room, 'guest5', 'Guest Five', T0 + 8000);
+  assert.equal(joinEnded.code, 'ROOM_ENDED');
+});
+
+test('only host can kick, transfer host, lock, end or update settings', () => {
+  const room = makeRoom();
+  join(room, 'guest1', 'Guest One');
+  join(room, 'guest2', 'Guest Two');
+
+  assert.equal(Room.kickMember(room, { uid: 'guest1' }, 'guest2', T0 + 3000).code, 'HOST_ONLY');
+  assert.equal(Room.transferHost(room, { uid: 'guest1' }, 'guest2', T0 + 3000).code, 'HOST_ONLY');
+  assert.equal(Room.endRoomByHost(room, { uid: 'guest1' }, T0 + 3000).code, 'HOST_ONLY');
+  assert.equal(
+    Room.hostUpdate(room, { uid: 'guest1' }, { locked: true }, T0 + 3000).code,
+    'HOST_ONLY'
+  );
+
+  const transferred = Room.transferHost(room, { uid: 'host1' }, 'guest2', T0 + 4000);
+  assert.equal(transferred.error, undefined);
+  assert.equal(transferred.room.hostId, 'guest2');
+  assert.equal(transferred.room.hostName, 'Guest Two');
+
+  // Old host no longer has host rights.
+  assert.equal(Room.endRoomByHost(transferred.room, { uid: 'host1' }, T0 + 5000).code, 'HOST_ONLY');
+
+  const locked = Room.hostUpdate(transferred.room, { uid: 'guest2' }, { locked: true }, T0 + 6000);
+  assert.equal(locked.room.locked, true);
+});
+
+test('host leaving transfers host; last member leaving ends room', () => {
+  const room = makeRoom();
+  join(room, 'guest1', 'Guest One');
+  join(room, 'guest2', 'Guest Two');
+  const left = Room.leaveRoom(room, { uid: 'host1' }, { now: T0 + 4000 });
+  assert.equal(left.room.hostId, 'guest1');
+  assert.equal(left.room.members.host1, undefined);
+
+  Room.leaveRoom(left.room, { uid: 'guest1' }, { now: T0 + 5000 });
+  const last = Room.leaveRoom(left.room, { uid: 'guest2' }, { now: T0 + 6000 });
+  assert.equal(last.room.playbackStatus, 'ended');
+  assert.equal(last.room.endedReason, 'empty');
+});
+
+test('sweepRoom transfers host after grace, prunes stale members and expires rooms', () => {
+  const config = Room.roomConfig({
+    hostGraceMs: 15000,
+    offlineMs: 10000,
+    participantTtlMs: 60000,
+    emptyTtlMs: 30000,
+    roomTtlMs: 100000,
+  });
+  const room = makeRoom({ config });
+  join(room, 'guest1', 'Guest One', T0 + 1000);
+  join(room, 'guest2', 'Guest Two', T0 + 2000);
+  room.members.host1.lastSeen = T0;
+  room.members.guest1.lastSeen = T0 + 20000;
+  room.members.guest2.lastSeen = T0 + 20000;
+
+  const afterGrace = Room.sweepRoom(room, T0 + 20000, config);
+  assert.equal(afterGrace.room.hostId, 'guest1');
+  assert.ok(afterGrace.room.members.host1); // still connected until participant TTL
+  assert.equal(afterGrace.changed, true);
+
+  const afterTtl = Room.sweepRoom(afterGrace.room, T0 + 90000, config);
+  assert.equal(afterTtl.room.members.host1, undefined);
+  assert.equal(afterTtl.room.members.guest1, undefined);
+
+  const expired = Room.sweepRoom(afterTtl.room, T0 + 100001, config);
+  assert.equal(expired.room.playbackStatus, 'ended');
+  assert.equal(expired.room.endedReason, 'expired');
+});
+
+test('empty room expires after configured TTL', () => {
+  const config = Room.roomConfig({
+    emptyTtlMs: 30000,
+    participantTtlMs: 10000,
+    roomTtlMs: 1000000,
+    hostGraceMs: 1000000,
+    offlineMs: 5000,
+  });
+  const room = makeRoom({ config });
+  room.members.host1.lastSeen = T0;
+  const emptied = Room.sweepRoom(room, T0 + 11000, config);
+  assert.equal(Object.keys(emptied.room.members).length, 0);
+  assert.ok(emptied.room.emptySince > 0);
+  assert.equal(emptied.room.playbackStatus, 'lobby');
+  const expired = Room.sweepRoom(emptied.room, T0 + 50000, config);
+  assert.equal(expired.room.playbackStatus, 'ended');
+  assert.equal(expired.room.endedReason, 'inactive');
+});
+
+test('chat validates content and reactions toggle per user', () => {
+  const room = makeRoom();
+  join(room, 'guest1', 'Guest One');
+  const empty = Room.addChatMessage(room, { uid: 'guest1' }, '   ', T0 + 1000);
+  assert.equal(empty.code, 'EMPTY_MESSAGE');
+  const long = Room.addChatMessage(room, { uid: 'guest1' }, 'x'.repeat(500), T0 + 1000);
+  assert.equal(long.message.text.length, Room.CHAT_MAX_LENGTH);
+  assert.equal(long.message.seq, 1);
+
+  const reacted = Room.reactToMessage(long.room, { uid: 'host1' }, 1, '🔥', T0 + 2000);
+  assert.equal(reacted.message.reactions['🔥'].host1, true);
+  const view = Room.publicChatMessage(reacted.message, 'host1');
+  assert.deepEqual(view.reactions['🔥'], { count: 1, mine: true });
+  const otherView = Room.publicChatMessage(reacted.message, 'guest1');
+  assert.deepEqual(otherView.reactions['🔥'], { count: 1, mine: false });
+  const toggled = Room.reactToMessage(reacted.room, { uid: 'host1' }, 1, '🔥', T0 + 3000);
+  assert.equal(toggled.message.reactions['🔥'], undefined);
+  const badEmoji = Room.reactToMessage(reacted.room, { uid: 'host1' }, 1, 'x', T0 + 4000);
+  assert.equal(badEmoji.code, 'BAD_EMOJI');
+});
+
+test('duration mismatch marks participant without overwriting room duration', () => {
+  const room = makeRoom();
+  join(room, 'guest1', 'Guest One');
+  Room.touchPresence(room, 'guest1', { durationSeconds: 605 }, T0 + 3000);
+  assert.equal(room.members.guest1.mediaMismatch, false);
+  Room.touchPresence(room, 'guest1', { durationSeconds: 900 }, T0 + 4000);
+  assert.equal(room.members.guest1.mediaMismatch, true);
+  assert.equal(room.durationSeconds, 600);
+});
+
+test('payload returns deltas since cursors and participant status', () => {
+  const room = makeRoom();
+  join(room, 'guest1', 'Guest One', T0 + 1000);
+  cmd(room, 'host1', 'start', {}, T0 + 2000);
+  const full = Room.buildRoomPayload(room, 'guest1', T0 + 3000, {
+    eventSince: 0,
+    chatSince: 0,
+    activitySince: 0,
+  });
+  assert.equal(full.room.playbackStatus, 'playing');
+  assert.equal(full.you.isHost, false);
+  assert.equal(full.participants.length, 2);
+  assert.equal(full.participants[0].uid, 'host1');
+  assert.equal(full.participants[0].isHost, true);
+  assert.equal(full.participants[0].online, true);
+  assert.equal(full.events.length, 1);
+  assert.ok(full.activity.length >= 2);
+
+  const delta = Room.buildRoomPayload(room, 'guest1', T0 + 3000, {
+    eventSince: full.eventCursor,
+    chatSince: full.chatCursor,
+    activitySince: full.activityCursor,
+  });
+  assert.equal(delta.events.length, 0);
+  assert.equal(delta.activity.length, 0);
+});
+
+test('presence becomes disconnected after offline threshold', () => {
+  const room = makeRoom();
+  join(room, 'guest1', 'Guest One', T0 + 15000);
+  const offline = Room.buildRoomView(room, 'host1', T0 + 20000, Room.roomConfig({ offlineMs: 10000 }));
+  const host = offline.participants.find((p) => p.uid === 'host1');
+  const guest = offline.participants.find((p) => p.uid === 'guest1');
+  assert.equal(host.online, false);
+  assert.equal(host.status, 'disconnected');
+  assert.equal(guest.online, true);
+});

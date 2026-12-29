@@ -62,3 +62,65 @@ the admin custom claim.
 The Flutter app's `AppState.defaultApiUrl` points to the deployed Vercel URL
 (`https://server-beta-rose.vercel.app`) and can be overridden with
 `--dart-define=API_URL=...` when building.
+
+## Watch Together (rooms)
+
+Watch Together rooms reuse this backend: Firebase Auth identifies each user, and
+room state is stored in Realtime Database under `rooms/<CODE>`. Every room
+mutation (commands, join, leave, kick, host transfer, lock, expiry sweep) runs in a
+server-side RTDB transaction in `server.js`, using the pure state machine in
+`room_engine.js`. The Flutter app never writes room data directly.
+
+Apply `database.rules.json` to the Realtime Database so direct client access is
+blocked and only the Admin SDK can read/write:
+
+```json
+{ "rules": { ".read": false, ".write": false } }
+```
+
+Room capacity defaults to 10 and is configurable with `ROOM_MAX_PARTICIPANTS`.
+Other optional tuning variables: `ROOM_TTL_MS` (room lifetime, default 6h),
+`ROOM_EMPTY_TTL_MS` (empty room expiry, default 30m), `ROOM_HOST_GRACE_MS`
+(host transfer grace, default 15s), `ROOM_OFFLINE_MS` (heartbeat offline age,
+default 12s), `ROOM_PARTICIPANT_TTL_MS` (stale member cleanup, default 60s),
+`ROOM_BUFFER_TIMEOUT_SEC` (pause-on-buffer timeout, default 10s),
+`ROOM_ENDED_RETENTION_MS` (ended room retention, default 1h).
+
+### Room endpoints (Bearer Firebase ID token required)
+
+- `POST /rooms` - create room (`mediaId`, optional `episodeUrl`, `episodeLabel`,
+  `durationSeconds`, `displayName`, `poster`, `kind`). Validates title access.
+- `POST /rooms/join` - join by `code` + `displayName`; re-validates title access,
+  lock, capacity and ended state. Rate limited.
+- `GET /rooms/:code/state` - snapshot + deltas (`eventSince`, `chatSince`,
+  `activitySince`), presence heartbeat, and room sweep (host grace transfer,
+  stale participant cleanup, expiry).
+- `POST /rooms/:code/command` - playback command with `eventId`,
+  `expectedVersion`, `action` (`start`, `play`, `pause`, `seek`, `skipForward`,
+  `skipBackward`, `setRate`, `setControlMode`) and optional `position`, `rate`,
+  `controlMode`, `reason`.
+- `POST /rooms/:code/status` - presence status (`ready`/`loading`/`buffering`)
+  and optional `durationSeconds` for media-version mismatch detection.
+- `POST /rooms/:code/leave`, `/end`, `/lock`, `/settings`, `/kick`,
+  `/transfer`, `/chat`, `/react`.
+- `GET /invite/:code` - public HTML invite page that shows only the room code
+  (no tokens or private video URLs).
+- `POST /admin/rooms/cleanup` - admin-only cleanup of ended/expired rooms.
+
+Room state stores `roomId`, `mediaId`, `hostId`, `playbackStatus`,
+`positionSeconds`, `playbackRate`, `updatedAtServer`, `stateVersion`,
+`lastActorId` and `controlMode`. Clients compute the expected playing position
+from the server timestamp and an estimated clock offset. Duplicate event IDs are
+ignored, stale absolute commands return `409 STALE_STATE` with a fresh snapshot,
+and relative +/-10 second skips are computed from the server's latest position.
+Because Vercel serverless functions cannot keep WebSockets open, clients poll
+`/state` about every 1.2 seconds; trade-off is roughly 1 second propagation delay
+for remote controls with no new infrastructure. Host-only mode, lock, capacity
+and title access are enforced server-side. Rate limits use
+`rateLimits/<uid>/<bucket>` in RTDB.
+
+### Tests
+
+```bash
+npm test    # room_engine tests + live route tests
+```

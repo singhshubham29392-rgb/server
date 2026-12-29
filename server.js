@@ -4,6 +4,9 @@ import admin from 'firebase-admin';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import { load } from 'cheerio';
+import * as Room from './room_engine.js';
+
+const ROOM_CONFIG = Room.roomConfig();
 
 const app = express();
 app.use(express.json({ limit: '50mb' }));
@@ -1405,6 +1408,160 @@ async function currentUser(req) {
     return null;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Watch Together helpers
+// ---------------------------------------------------------------------------
+
+async function rateLimit(uid, bucket, limit, windowMs) {
+  try {
+    const d = await rtdb();
+    const ref = d.ref(`rateLimits/${uid}/${bucket}`);
+    const now = Date.now();
+    let allowed = false;
+    await ref.transaction((cur) => {
+      if (!cur || !cur.resetAt || cur.resetAt <= now) {
+        allowed = true;
+        return { count: 1, resetAt: now + windowMs };
+      }
+      if (cur.count >= limit) {
+        allowed = false;
+        return undefined;
+      }
+      allowed = true;
+      return { count: cur.count + 1, resetAt: cur.resetAt };
+    });
+    return allowed;
+  } catch {
+    return false;
+  }
+}
+
+async function cleanupOldRooms() {
+  try {
+    const d = await rtdb();
+    const snap = await d.ref('rooms').get();
+    if (!snap.exists()) return 0;
+    const now = Date.now();
+    const updates = {};
+    let removed = 0;
+    for (const [code, room] of Object.entries(snap.val() || {})) {
+      if (Room.roomIsExpiredForCleanup(room, now, ROOM_CONFIG)) {
+        updates['rooms/' + code] = null;
+        removed++;
+      }
+    }
+    if (removed > 0) await d.ref().update(updates);
+    return removed;
+  } catch {
+    return 0;
+  }
+}
+
+async function readRoom(code) {
+  const d = await rtdb();
+  const snap = await d.ref('rooms/' + code).get();
+  return snap.exists() ? snap.val() : null;
+}
+
+// Runs fn inside a transaction on the room so concurrent commands, joins,
+// kicks and host transfers are serialized by the database.
+async function withRoom(code, fn) {
+  const d = await rtdb();
+  const ref = d.ref('rooms/' + code);
+  let meta = { ran: false };
+  const tx = await ref.transaction((current) => {
+    meta = { ran: true };
+    if (!current) {
+      meta.notFound = true;
+      return undefined;
+    }
+    const working = structuredClone(current);
+    const now = Date.now();
+    const swept = Room.sweepRoom(working, now, ROOM_CONFIG);
+    const base = swept.room;
+    let result;
+    try {
+      result = fn(base, now) || {};
+    } catch (e) {
+      result = { error: e.message || 'Server error', code: 'SERVER_ERROR', status: 500 };
+    }
+    meta.result = result;
+    meta.after = result.room || base;
+    meta.swept = swept.changed;
+    if (result.error) {
+      meta.aborted = true;
+      meta.abortedRoom = base;
+      return swept.changed ? base : undefined;
+    }
+    return result.room || base;
+  });
+  if (meta.notFound) {
+    return { error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND', status: 404 };
+  }
+  if (!meta.ran) {
+    return { error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND', status: 404 };
+  }
+  const committed = tx.snapshot.exists() ? tx.snapshot.val() : null;
+  const room = committed || meta.abortedRoom || meta.after || null;
+  const result = meta.result || {};
+  if (result.error) {
+    return { ...result, room: room || result.room || null, errorResult: true };
+  }
+  return { ...result, room: room || result.room || null };
+}
+
+function parseRoomCursors(query) {
+  const parse = (v) => {
+    if (v === undefined || v === null || v === '') return 0;
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  };
+  return {
+    eventSince: parse(query.eventSince),
+    chatSince: parse(query.chatSince),
+    activitySince: parse(query.activitySince),
+  };
+}
+
+async function resolveRoomMedia(mediaId, episodeUrl) {
+  if (!mediaId) return { error: 'mediaId is required.', status: 400 };
+  const c = await cfg();
+  let item = null;
+  try {
+    item = await resolveTitleItem(mediaId);
+  } catch {
+    item = null;
+  }
+  if (!item) return { error: 'Title not found.', status: 404 };
+  if (c.hidden.includes(item.id) || c.hidden.includes(mediaId)) {
+    return { error: 'This title is not available.', status: 403 };
+  }
+  if (episodeUrl) {
+    if (
+      typeof episodeUrl !== 'string' ||
+      episodeUrl.length > 800 ||
+      !normalizeEmbedUrl(episodeUrl)
+    ) {
+      return { error: 'Episode source is not available.', status: 403 };
+    }
+  }
+  return { item };
+}
+
+function roomSnapshotPayload(room, uid, now, cursors = {}) {
+  return Room.buildRoomPayload(room, uid, now, { ...cursors, config: ROOM_CONFIG });
+}
+
+function slimSnapshot(room, uid, now) {
+  return Room.buildRoomPayload(room, uid, now, {
+    eventSince: Number(room.eventSeq) || 0,
+    chatSince: Number(room.chatSeq) || 0,
+    activitySince: Number(room.activitySeq) || 0,
+    config: ROOM_CONFIG,
+  });
+}
+
 
 async function authRest(method, email, password) {
   const key = process.env.FIREBASE_WEB_API_KEY;
@@ -3361,6 +3518,15 @@ app.get('/version-control', async (_req, res) => {
   }
 });
 
+app.get('/invite/:code', (req, res) => {
+  const code = Room.normalizeRoomCode(req.params.code);
+  if (!Room.isValidRoomCode(code)) {
+    res.status(404).type('html').send('<!doctype html><title>Invalid invite</title><h2>Invalid invite code.</h2>');
+    return;
+  }
+  res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NetFix Watch Together</title><style>body{background:#08090e;color:#f8fafc;font-family:sans-serif;display:flex;justify-content:center;padding:32px}main{max-width:420px;background:#171b2a;border:1px solid #ffffff22;border-radius:18px;padding:24px}h1{font-size:22px}.code{font-size:30px;letter-spacing:6px;font-weight:800;color:#ff3b47;margin:18px 0}a{color:#ff3b47}</style></head><body><main><h1>NetFix Watch Together</h1><p>Open the NetFix app and choose <b>Watch Together &rarr; Join Room</b>.</p><p>Room code</p><div class="code">${escapeHtml(code)}</div><p>No login tokens or video links are included in this invite.</p></main></body></html>`);
+});
+
 app.use(async (req, res, next) => {
   try {
     req.user = await currentUser(req);
@@ -3453,6 +3619,332 @@ app.post('/favorite', async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Watch Together rooms (all routes below require a verified Firebase user)
+// ---------------------------------------------------------------------------
+
+app.post('/rooms', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    if (!(await rateLimit(uid, 'room_create', 20, 60 * 60 * 1000))) {
+      return res.status(429).json({ error: 'Too many rooms created. Try again later.', code: 'RATE_LIMIT' });
+    }
+    const b = req.body || {};
+    const mediaId = Room.sanitizeMediaId(b.mediaId);
+    if (!mediaId) return res.status(400).json({ error: 'Valid mediaId is required.', code: 'BAD_MEDIA' });
+    const episodeUrl = typeof b.episodeUrl === 'string' ? b.episodeUrl.trim().slice(0, 800) : '';
+    const access = await resolveRoomMedia(mediaId, episodeUrl);
+    if (access.error) return res.status(access.status || 403).json({ error: access.error, code: 'MEDIA_ACCESS' });
+    const item = access.item;
+    const displayName = Room.sanitizeDisplayName(
+      b.displayName,
+      String(req.user.email || 'Viewer').split('@')[0]
+    );
+
+    let roomObj = null;
+    let code = '';
+    const d = await rtdb();
+    for (let attempt = 0; attempt < 6 && !roomObj; attempt++) {
+      code = Room.generateRoomCode();
+      const now = Date.now();
+      const candidate = Room.createRoomObject({
+        code,
+        mediaId,
+        mediaTitle: item.title || 'Untitled',
+        poster: b.poster || item.poster || '',
+        kind: b.kind || item.kind || 'movie',
+        source: item.source || '',
+        episodeUrl,
+        episodeLabel: b.episodeLabel || '',
+        durationSeconds: b.durationSeconds || 0,
+        host: { uid, email: req.user.email || '' },
+        displayName,
+        now,
+        config: ROOM_CONFIG,
+      });
+      const tx = await d.ref('rooms/' + code).transaction((cur) => (cur === null ? candidate : undefined));
+      if (tx.committed && tx.snapshot.exists()) {
+        roomObj = tx.snapshot.val();
+      }
+    }
+    if (!roomObj) return res.status(500).json({ error: 'Could not create a room. Try again.', code: 'CREATE_FAILED' });
+    cleanupOldRooms().catch(() => {});
+    res.json(roomSnapshotPayload(roomObj, uid, Date.now(), { eventSince: 0, chatSince: 0, activitySince: 0 }));
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.post('/rooms/join', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    if (!(await rateLimit(uid, 'room_join', 12, 60 * 1000))) {
+      return res.status(429).json({ error: 'Too many join attempts. Wait a minute and try again.', code: 'RATE_LIMIT' });
+    }
+    const code = Room.normalizeRoomCode(req.body?.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(400).json({ error: 'Enter a valid 8-character room code.', code: 'BAD_CODE' });
+    }
+    const existing = await readRoom(code);
+    if (!existing) return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    // Movie access is validated separately for every joining user.
+    const access = await resolveRoomMedia(existing.mediaId, existing.episodeUrl);
+    if (access.error) return res.status(access.status || 403).json({ error: access.error, code: 'MEDIA_ACCESS' });
+    const result = await withRoom(code, (room, now) =>
+      Room.joinRoom(room, req.user, { displayName: req.body?.displayName, now, config: ROOM_CONFIG })
+    );
+    if (result.error) {
+      const out = { error: result.error, code: result.code };
+      if (result.room && result.code === 'ROOM_ENDED') {
+        out.snapshot = roomSnapshotPayload(result.room, uid, Date.now(), {});
+        out.serverNow = out.snapshot.serverNow;
+      }
+      return res.status(result.status || 400).json(out);
+    }
+    res.json(roomSnapshotPayload(result.room, uid, Date.now(), { eventSince: 0, chatSince: 0, activitySince: 0 }));
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.get('/rooms/:code/state', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const cursors = parseRoomCursors(req.query);
+    const result = await withRoom(code, (room, now) => {
+      const membership = Room.ensureMember(room, uid);
+      if (membership.error) return membership;
+      Room.touchPresence(room, uid, null, now);
+      return { room };
+    });
+    if (result.error) {
+      return res.status(result.status || 400).json({ error: result.error, code: result.code });
+    }
+    res.json(roomSnapshotPayload(result.room, uid, Date.now(), cursors));
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.post('/rooms/:code/command', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    if (!(await rateLimit(uid, 'room_cmd', 60, 10 * 1000))) {
+      return res.status(429).json({ error: 'Too many playback commands. Slow down.', code: 'RATE_LIMIT' });
+    }
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const body = req.body || {};
+    const result = await withRoom(code, (room, now) =>
+      Room.applyPlaybackCommand(room, body, { uid, name: '' }, now)
+    );
+    if (result.error) {
+      const out = { error: result.error, code: result.code };
+      if (
+        result.room &&
+        ['STALE_STATE', 'HOST_ONLY', 'ROOM_ENDED'].includes(result.code)
+      ) {
+        out.snapshot = slimSnapshot(result.room, uid, Date.now());
+        out.serverNow = out.snapshot.serverNow;
+      }
+      return res.status(result.status || 400).json(out);
+    }
+    res.json({
+      ok: true,
+      duplicate: !!result.duplicate,
+      applied: result.applied !== false,
+      event: result.event || null,
+      snapshot: slimSnapshot(result.room, uid, Date.now()),
+    });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.post('/rooms/:code/status', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    if (!(await rateLimit(uid, 'room_status', 80, 10 * 1000))) {
+      return res.status(429).json({ error: 'Too many status updates.', code: 'RATE_LIMIT' });
+    }
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const result = await withRoom(code, (room, now) =>
+      Room.touchPresence(room, uid, req.body || {}, now)
+    );
+    if (result.error) return res.status(result.status || 400).json({ error: result.error, code: result.code });
+    res.json({ ok: true, mediaMismatch: !!result.member?.mediaMismatch });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.post('/rooms/:code/leave', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const result = await withRoom(code, (room, now) => Room.leaveRoom(room, req.user, { now, config: ROOM_CONFIG }));
+    if (result.error) return res.status(result.status || 400).json({ error: result.error, code: result.code });
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.post('/rooms/:code/end', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const result = await withRoom(code, (room, now) => Room.endRoomByHost(room, { uid }, now));
+    if (result.error) {
+      const out = { error: result.error, code: result.code };
+      if (result.room && result.code === 'HOST_ONLY') out.snapshot = slimSnapshot(result.room, uid, Date.now());
+      return res.status(result.status || 400).json(out);
+    }
+    res.json({ ok: true, snapshot: slimSnapshot(result.room, uid, Date.now()) });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.post('/rooms/:code/lock', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const result = await withRoom(code, (room, now) =>
+      Room.hostUpdate(room, { uid }, { locked: !!req.body?.locked }, now, ROOM_CONFIG)
+    );
+    if (result.error) {
+      const out = { error: result.error, code: result.code };
+      if (result.room && result.code === 'HOST_ONLY') out.snapshot = slimSnapshot(result.room, uid, Date.now());
+      return res.status(result.status || 400).json(out);
+    }
+    res.json({ ok: true, snapshot: slimSnapshot(result.room, uid, Date.now()) });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.post('/rooms/:code/settings', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const body = req.body || {};
+    const patch = {};
+    if (body.pauseOnBuffer != null) patch.pauseOnBuffer = !!body.pauseOnBuffer;
+    if (body.bufferTimeoutSec != null) patch.bufferTimeoutSec = body.bufferTimeoutSec;
+    if (body.locked != null) patch.locked = !!body.locked;
+    const result = await withRoom(code, (room, now) => Room.hostUpdate(room, { uid }, patch, now, ROOM_CONFIG));
+    if (result.error) {
+      const out = { error: result.error, code: result.code };
+      if (result.room && result.code === 'HOST_ONLY') out.snapshot = slimSnapshot(result.room, uid, Date.now());
+      return res.status(result.status || 400).json(out);
+    }
+    res.json({ ok: true, snapshot: slimSnapshot(result.room, uid, Date.now()) });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.post('/rooms/:code/kick', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const targetUid = String(req.body?.uid || '').slice(0, 160);
+    const result = await withRoom(code, (room, now) => Room.kickMember(room, { uid }, targetUid, now));
+    if (result.error) return res.status(result.status || 400).json({ error: result.error, code: result.code });
+    res.json({ ok: true, snapshot: slimSnapshot(result.room, uid, Date.now()) });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.post('/rooms/:code/transfer', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const targetUid = String(req.body?.uid || '').slice(0, 160);
+    const result = await withRoom(code, (room, now) => Room.transferHost(room, { uid }, targetUid, now));
+    if (result.error) {
+      const out = { error: result.error, code: result.code };
+      if (result.room && result.code === 'HOST_ONLY') out.snapshot = slimSnapshot(result.room, uid, Date.now());
+      return res.status(result.status || 400).json(out);
+    }
+    res.json({ ok: true, snapshot: slimSnapshot(result.room, uid, Date.now()) });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.post('/rooms/:code/chat', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    if (
+      !(await rateLimit(uid, 'chat_burst', 5, 5 * 1000)) ||
+      !(await rateLimit(uid, 'chat_slow', 25, 60 * 1000))
+    ) {
+      return res.status(429).json({ error: 'You are sending messages too fast.', code: 'RATE_LIMIT' });
+    }
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const result = await withRoom(code, (room, now) =>
+      Room.addChatMessage(room, { uid }, req.body?.text, now, ROOM_CONFIG)
+    );
+    if (result.error) return res.status(result.status || 400).json({ error: result.error, code: result.code });
+    res.json({ ok: true, message: Room.publicChatMessage(result.message, uid) });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+app.post('/rooms/:code/react', async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    if (!(await rateLimit(uid, 'chat_react', 40, 10 * 1000))) {
+      return res.status(429).json({ error: 'Too many reactions.', code: 'RATE_LIMIT' });
+    }
+    const code = Room.normalizeRoomCode(req.params.code);
+    if (!Room.isValidRoomCode(code)) {
+      return res.status(404).json({ error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND' });
+    }
+    const result = await withRoom(code, (room, now) =>
+      Room.reactToMessage(room, { uid }, req.body?.seq, req.body?.emoji, now)
+    );
+    if (result.error) return res.status(result.status || 400).json({ error: result.error, code: result.code });
+    res.json({ ok: true, message: Room.publicChatMessage(result.message, uid) });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
 app.use('/admin', async (req, res, next) => (req.user.admin ? next() : res.status(403).json({ error: 'Admin only' })));
 
 app.get('/admin/settings', async (_, res) => res.json(await cfg()));
@@ -3522,6 +4014,14 @@ app.post('/admin/title', async (req, res) => {
 app.delete('/admin/title/:id', async (req, res) => {
   await (await rtdb()).ref('titles/' + req.params.id).remove();
   res.json({ ok: true });
+});
+
+app.post('/admin/rooms/cleanup', async (_, res) => {
+  try {
+    res.json({ ok: true, removed: await cleanupOldRooms() });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 app.use((e, _req, res, _next) => res.status(500).json({ error: e.message || 'Server error' }));
