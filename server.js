@@ -1473,8 +1473,13 @@ async function withRoom(code, fn) {
   const tx = await ref.transaction((current) => {
     meta = { ran: true };
     if (!current) {
-      meta.notFound = true;
-      return undefined;
+      // The Node SDK can call this first with local null before it reads the
+      // server value. Returning undefined here cancels the transaction and
+      // turns every existing room into a false ROOM_NOT_FOUND. Return null
+      // instead: the SDK then fetches the server value and calls this again
+      // with the real room. A truly missing room commits null and is handled
+      // as not found below.
+      return null;
     }
     const working = structuredClone(current);
     const now = Date.now();
@@ -1496,17 +1501,14 @@ async function withRoom(code, fn) {
     }
     return result.room || base;
   });
-  if (meta.notFound) {
-    return { error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND', status: 404 };
-  }
-  if (!meta.ran) {
-    return { error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND', status: 404 };
-  }
   const committed = tx.snapshot.exists() ? tx.snapshot.val() : null;
   const room = committed || meta.abortedRoom || meta.after || null;
   const result = meta.result || {};
   if (result.error) {
     return { ...result, room: room || result.room || null, errorResult: true };
+  }
+  if (!meta.ran || !room) {
+    return { error: 'Room not found or expired.', code: 'ROOM_NOT_FOUND', status: 404 };
   }
   return { ...result, room: room || result.room || null };
 }
