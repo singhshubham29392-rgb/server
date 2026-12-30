@@ -1147,6 +1147,84 @@ async function buildToonixPlayInfo(req, item, requestedEpisode, requestedSeason)
   };
 }
 
+const toonixMatchCache = new Map();
+
+// Finds the Toonix catalog row for an anime item with a TMDB/legacy id.
+async function toonixMatchForItem(item) {
+  if (!item) return null;
+  if (itemIsToonix(item)) return item;
+  const title = String(item.title || '').trim();
+  const want = normSearchText(title);
+  if (!want) return null;
+  const isMovie =
+    String(item.mediaType || '').toLowerCase() === 'movie' ||
+    String(item.kind || '').toLowerCase() === 'movie';
+  const year = String(item.year || '').slice(0, 4);
+  const key = `${isMovie ? 'movie' : 'show'}|${want}|${year}`;
+  if (toonixMatchCache.has(key)) return toonixMatchCache.get(key);
+  let out = null;
+  try {
+    const rows = await Toonix.catalog();
+    const wantTokens = want.split(' ').filter(Boolean);
+    let best = null;
+    let bestScore = 0;
+    for (const row of rows) {
+      const rowIsMovie = row.kind !== 'cartoon';
+      if (rowIsMovie !== isMovie) continue;
+      const name = normSearchText(row.title);
+      if (!name) continue;
+      let score = 0;
+      if (name === want) score += 100;
+      else {
+        const tokens = name.split(' ').filter(Boolean);
+        const common = tokens.filter((t) => wantTokens.includes(t)).length;
+        const ratio = common / Math.max(tokens.length, wantTokens.length, 1);
+        if (common < 3 || ratio < 0.75) continue;
+        score += Math.round(ratio * 70);
+      }
+      if (year && row.year && String(row.year).slice(0, 4) === year) score += 25;
+      if (score > bestScore) {
+        bestScore = score;
+        best = row;
+      }
+    }
+    out = best;
+  } catch {}
+  toonixMatchCache.set(key, out);
+  if (toonixMatchCache.size > 300) {
+    const oldest = toonixMatchCache.keys().next().value;
+    if (oldest !== undefined) toonixMatchCache.delete(oldest);
+  }
+  return out;
+}
+
+function toonixServerPayload(item, txItem, season, episode) {
+  const tx = Toonix.parseToonixId(txItem.id) || Toonix.parseToonixPage(txItem.page);
+  const slug = tx?.slug || '';
+  const url =
+    tx?.type === 'movie'
+      ? `https://toonix.bond/watch/${encodeURIComponent(slug)}`
+      : `https://toonix.bond/show/${encodeURIComponent(slug)}/${season}/${episode}`;
+  return {
+    id: item.id,
+    title: item.title || txItem.title,
+    anime: true,
+    defaultServer: 'toonix',
+    activeServer: 'toonix',
+    season,
+    episode,
+    servers: [
+      {
+        key: 'toonix',
+        host: 'Toonix',
+        url,
+        downloads: false,
+        reportsProgress: false,
+      },
+    ],
+  };
+}
+
 // Finds a title in RTDB. TMDB search results are not stored in RTDB anymore,
 // so ids like "tmdb:movie:603" are resolved from TMDB on demand.
 async function resolveTitleItem(id) {
@@ -3207,11 +3285,10 @@ app.get('/details/:id', async (req, res) => {
           Toonix.parseToonixId(item.id) || Toonix.parseToonixPage(item.page) || {}
         )
       : null;
-    const embedUrl = toonixItem
-      ? ''
-      : itemIsAnime(item)
-      ? helloAnimeEmbedForItem(item)
-      : movieDeckUrlForItem(item, req.query.server);
+    const embedUrl =
+      toonixItem || itemIsAnime(item)
+        ? ''
+        : movieDeckUrlForItem(item, req.query.server);
     const cacheRef = d.ref('detailsCache/' + detailsCacheKey(item.id));
 
     try {
@@ -3391,13 +3468,10 @@ function platformDiscoverRow(item, mediaType, forceAnime = false) {
     row.category === 'anime' ||
     (row.language === 'ja' && (row.genres || []).includes('Animation'));
   if (looksAnime) {
-    // Platform anime plays from HelloAnime. The ha: id keeps the HelloAnime
-    // mapping when the title is opened and played.
+    // Anime rows keep their TMDB id. They are matched to Toonix below; if no
+    // Toonix title exists they still play from the MovieDeck servers.
     row.kind = 'cartoon';
     row.category = 'anime';
-    row.id = `ha:${mediaType}:${row.tmdbId}`;
-    row.source = 'helloanime.in';
-    row.page = helloAnimeEmbedForItem({ tmdbId: row.tmdbId, mediaType }, 1, 1);
   }
   return row;
 }
@@ -3462,33 +3536,25 @@ app.get('/platform/:key', async (req, res) => {
       }
     }
     const seen = new Set();
-    const unique = rows.filter((row) => {
+    let unique = rows.filter((row) => {
       if (seen.has(row.id)) return false;
       seen.add(row.id);
       return true;
     });
-    const toonixAnime = await toonixCatalogRows(c, false);
-    if (toonixAnime.length > 0) {
-      const byTitle = new Map();
-      for (const row of toonixAnime) {
-        if (row.category !== 'anime') continue;
-        const key = normSearchText(row.title);
-        if (key && !byTitle.has(key)) byTitle.set(key, row);
-      }
-      for (let i = 0; i < unique.length; i++) {
-        const row = unique[i];
-        if (String(row.category || '').toLowerCase() !== 'anime') continue;
-        const match = byTitle.get(normSearchText(row.title));
-        if (!match) continue;
-        unique[i] = {
+    unique = await Promise.all(
+      unique.map(async (row) => {
+        if (String(row.category || '').toLowerCase() !== 'anime') return row;
+        const match = await toonixMatchForItem(row);
+        if (!match) return row;
+        return {
           ...match,
           poster: match.poster || row.poster,
           overview: row.overview || match.overview || '',
           popularity: Number(row.popularity) || 0,
           rating: Number(row.rating) || 0,
         };
-      }
-    }
+      })
+    );
     unique.sort(
       (a, b) => (Number(b.popularity) || 0) - (Number(a.popularity) || 0)
     );
@@ -3522,70 +3588,42 @@ app.get('/servers/:id', async (req, res) => {
     if (c.hidden.includes(item.id)) return res.status(404).json({ error: 'Hidden' });
     const season = Math.max(1, Number(req.query.season) || 1);
     const episode = Math.max(1, Number(req.query.episode) || 1);
-    if (itemIsToonix(item)) {
-      const tx = Toonix.parseToonixId(item.id) || Toonix.parseToonixPage(item.page);
-      const slug = tx?.slug || '';
-      const url =
-        tx?.type === 'movie'
-          ? `https://toonix.bond/watch/${encodeURIComponent(slug)}`
-          : `https://toonix.bond/show/${encodeURIComponent(slug)}/${season}/${episode}`;
-      return res.json({
-        id: item.id,
-        title: item.title,
-        anime: true,
-        defaultServer: 'toonix',
-        activeServer: 'toonix',
-        season,
-        episode,
-        servers: [
-          {
-            key: 'toonix',
-            host: 'Toonix',
-            url,
-            downloads: false,
-            reportsProgress: false,
-          },
-        ],
-      });
+    const toonixTarget = itemIsToonix(item)
+      ? item
+      : itemIsAnime(item)
+      ? await toonixMatchForItem(item)
+      : null;
+    if (toonixTarget) {
+      return res.json(toonixServerPayload(item, toonixTarget, season, episode));
     }
     if (itemIsAnime(item)) {
-      const url = helloAnimeEmbedForItem(item, season, episode);
+      // Anime without a Toonix match falls back to the MovieDeck servers.
       const tmdbId = itemTmdbId(item);
+      if (!tmdbId) {
+        return res.status(404).json({ error: 'No stream servers for this title' });
+      }
       const mediaType = itemMediaType(item);
-      // MovieDeck servers are listed as a fallback for anime. Some anime
-      // titles are not in the HelloAnime catalog and need another server.
-      const fallback = tmdbId
-        ? MOVIEDECK_SERVERS.map((s) => ({
-            key: s.key,
-            host: s.host,
-            url:
-              mediaType === 'movie'
-                ? s.movie(tmdbId)
-                : s.tv(tmdbId, season, episode),
-            downloads: !!s.downloads,
-            reportsProgress: !!s.reportsProgress,
-          }))
-        : [];
+      const servers = MOVIEDECK_SERVERS.map((s) => ({
+        key: s.key,
+        host: s.host,
+        url:
+          mediaType === 'movie'
+            ? s.movie(tmdbId)
+            : s.tv(tmdbId, season, episode),
+        downloads: !!s.downloads,
+        reportsProgress: !!s.reportsProgress,
+      }));
       const requested = String(req.query.server || '').trim().toLowerCase();
       const activeMd = MOVIEDECK_SERVERS.find((s) => s.key === requested);
       return res.json({
         id: item.id,
         title: item.title,
         anime: true,
-        defaultServer: 'helloanime',
-        activeServer: activeMd ? activeMd.key : 'helloanime',
+        defaultServer: DEFAULT_MOVIEDECK_SERVER,
+        activeServer: activeMd ? activeMd.key : DEFAULT_MOVIEDECK_SERVER,
         season,
         episode,
-        servers: [
-          {
-            key: 'helloanime',
-            host: 'HelloAnime',
-            url,
-            downloads: false,
-            reportsProgress: false,
-          },
-          ...fallback,
-        ],
+        servers,
       });
     }
     const tmdbId = itemTmdbId(item);
@@ -3630,49 +3668,31 @@ app.get('/play/:id', async (req, res) => {
       seasonQuery === undefined || seasonQuery === '' ? NaN : Number(seasonQuery);
     const ad = c.ads.length ? c.ads[Math.floor(Math.random() * c.ads.length)] : '';
 
-    if (itemIsToonix(item)) {
+    const toonixTarget = itemIsToonix(item)
+      ? item
+      : itemIsAnime(item)
+      ? await toonixMatchForItem(item)
+      : null;
+    if (toonixTarget) {
+      const txItem = {
+        ...toonixTarget,
+        poster: toonixTarget.poster || item.poster || '',
+        title: item.title || toonixTarget.title || '',
+      };
       const info = await buildToonixPlayInfo(
         req,
-        item,
+        txItem,
         requestedEpisode,
         requestedSeason
       );
       if (!info || (!info.frameUrl && !info.page && info.streams.length === 0)) {
         return res.status(404).json({ error: 'No playable stream found' });
       }
-      return res.json({ ...info, ad });
+      return res.json({ ...info, ad, server: 'toonix' });
     }
 
-    // Anime plays from HelloAnime. Movies and series play from the MovieDeck
+    // Anime without a Toonix match, movies and series play from the MovieDeck
     // server list. Everything else is gone.
-    if (itemIsAnime(item)) {
-      // A MovieDeck server can be picked for anime as a fallback. Without a
-      // server (or with "helloanime") anime plays from HelloAnime.
-      const animeServerKey = String(req.query.server || '').trim().toLowerCase();
-      const animeMd = MOVIEDECK_SERVERS.find((s) => s.key === animeServerKey);
-      if (animeMd) {
-        const mdInfo = await buildMovieDeckPlayInfo(
-          req,
-          item,
-          animeMd.key,
-          requestedEpisode,
-          requestedSeason
-        );
-        if (mdInfo) return res.json({ ...mdInfo, ad });
-      }
-      const info = await buildHelloAnimePlayInfo(item, requestedEpisode, requestedSeason);
-      return res.json({
-        streams: [],
-        streamHeaders: {},
-        page: info.page,
-        frameUrl: '',
-        episodes: info.episodes,
-        seasons: info.seasons,
-        episodeInfo: info.episodeInfo,
-        ad,
-        server: 'helloanime',
-      });
-    }
     const movieDeckInfo = await buildMovieDeckPlayInfo(
       req,
       item,
@@ -3895,10 +3915,15 @@ app.get('/download/:id', async (req, res) => {
     const requestedSeason =
       seasonQuery === undefined || seasonQuery === '' ? NaN : Number(seasonQuery);
 
-    if (itemIsToonix(item)) {
+    const toonixDownloadItem = itemIsToonix(item)
+      ? item
+      : itemIsAnime(item)
+      ? await toonixMatchForItem(item)
+      : null;
+    if (toonixDownloadItem) {
       const info = await buildToonixPlayInfo(
         req,
-        item,
+        toonixDownloadItem,
         requestedEpisode,
         requestedSeason
       );
