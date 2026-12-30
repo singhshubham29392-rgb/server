@@ -2567,6 +2567,17 @@ function formatCatalogRows(rawMap, c, isAdminUser) {
         source: x.source || '',
         page: x.page || '',
       };
+      // Stored rows can carry an old kind/category. TMDB ids know their type.
+      if (String(x.id || '').startsWith('tmdb:movie:')) {
+        row.kind = 'movie';
+        row.category = 'movie';
+      } else if (String(x.id || '').startsWith('tmdb:tv:')) {
+        const cat = String(row.category || '').toLowerCase();
+        if (row.kind !== 'cartoon' && cat !== 'anime' && cat !== 'kdrama') {
+          row.kind = 'series';
+          row.category = 'tv';
+        }
+      }
       for (const key of [
         'genres',
         'region',
