@@ -1252,21 +1252,28 @@ async function resolveTitleItem(id) {
       seasons: [],
     };
   }
+  // TMDB ids always resolve from live TMDB first. Stored RTDB rows can be
+  // stale (wrong title/type/year) and must not override fresh metadata.
+  const parsed = parseTmdbPublicId(id);
+  if (parsed) {
+    try {
+      const data = await fetchTmdb(`/${parsed.mediaType}/${parsed.tmdbId}`);
+      if (data && (data.title || data.name)) {
+        const enriched = {
+          ...data,
+          genre_ids: Array.isArray(data.genres)
+            ? data.genres.map((genre) => genre.id)
+            : [],
+        };
+        const row = tmdbRowFromItem(enriched, parsed.mediaType);
+        return { ...row, id: String(id) };
+      }
+    } catch {}
+  }
   const d = await rtdb();
   const snap = await d.ref('titles/' + id).get();
   if (snap.exists()) return snap.val();
-  const parsed = parseTmdbPublicId(id);
-  if (!parsed) return null;
-  const data = await fetchTmdb(`/${parsed.mediaType}/${parsed.tmdbId}`);
-  if (!data || (!data.title && !data.name)) return null;
-  const enriched = {
-    ...data,
-    genre_ids: Array.isArray(data.genres)
-      ? data.genres.map((genre) => genre.id)
-      : [],
-  };
-  const row = tmdbRowFromItem(enriched, parsed.mediaType);
-  return { ...row, id: String(id) };
+  return null;
 }
 
 function withVidriftParams(base, item) {
@@ -2024,7 +2031,7 @@ body.fills #v{z-index:9999}
 </style>
 </head>
 <body>
-<iframe id="v" src="${srcAttr}" allowfullscreen allow="autoplay; fullscreen; orientation-lock; encrypted-media; picture-in-picture; accelerometer; gyroscope" referrerpolicy="strict-origin"></iframe>
+<iframe id="v" src="${srcAttr}" allowfullscreen allow="autoplay; fullscreen; encrypted-media; picture-in-picture; accelerometer; gyroscope" referrerpolicy="strict-origin"></iframe>
 <script>
 (function(){
   var frame = document.getElementById('v');
@@ -2883,7 +2890,8 @@ app.get('/search', async (req, res) => {
     } catch {}
 
     const mergedMap = {};
-    for (const item of [...liveMatches, ...localMatches]) {
+    // Live TMDB rows win over stored rows when both have the same id.
+    for (const item of [...localMatches, ...liveMatches]) {
       if (item && item.id) mergedMap[item.id] = item;
     }
     let rows = formatCatalogRows(mergedMap, c, !!u?.admin);
@@ -3167,7 +3175,7 @@ function youtubeTrailer(video) {
 
 const DETAILS_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const detailsCacheKey = (id) =>
-  crypto.createHash('sha256').update(String(id)).digest('hex');
+  crypto.createHash('sha256').update('v2|' + String(id)).digest('hex');
 
 async function fetchTmdbDetails(item) {
   const apiKey = process.env.TMDB_API_KEY;
