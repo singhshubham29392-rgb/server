@@ -3135,6 +3135,57 @@ async function fetchYouTubeTrailer(title, year) {
   });
 }
 
+const toonixTmdbCache = new Map();
+
+// Finds the TMDB entry for a Toonix title by name, year and type.
+async function toonixTmdbItem(item, meta) {
+  if (!process.env.TMDB_API_KEY) return null;
+  const title = String(item?.title || meta?.title || '').trim();
+  if (!title) return null;
+  const isMovie =
+    String(item?.mediaType || '').toLowerCase() === 'movie' ||
+    String(item?.kind || '').toLowerCase() === 'movie';
+  const mediaType = isMovie ? 'movie' : 'tv';
+  const year = String(meta?.year || item?.year || '').trim();
+  const key = `${mediaType}|${normSearchText(title)}|${year}`;
+  if (toonixTmdbCache.has(key)) return toonixTmdbCache.get(key);
+  let out = null;
+  try {
+    const json = await fetchTmdbSearch(title, mediaType, 1);
+    const want = normSearchText(title);
+    let best = null;
+    let bestScore = -1;
+    for (const r of json?.results || []) {
+      const name = normSearchText(r.name || r.title || '');
+      if (!name) continue;
+      let score = 0;
+      if (name === want) score += 100;
+      else if (name.startsWith(want) || want.startsWith(name)) score += 40;
+      else continue;
+      const rYear =
+        Number(String(r.release_date || r.first_air_date || '').slice(0, 4)) || 0;
+      const iYear = Number(year) || 0;
+      if (rYear && iYear) score += Math.max(0, 30 - Math.abs(rYear - iYear) * 3);
+      else if (!iYear) score += 5;
+      if (Array.isArray(r.genre_ids) && r.genre_ids.includes(16)) score += 10;
+      score += Math.min(10, (Number(r.popularity) || 0) / 40);
+      if (score > bestScore) {
+        bestScore = score;
+        best = r;
+      }
+    }
+    if (best?.id) {
+      out = { ...item, title, tmdbId: String(best.id), mediaType };
+    }
+  } catch {}
+  toonixTmdbCache.set(key, out);
+  if (toonixTmdbCache.size > 200) {
+    const oldest = toonixTmdbCache.keys().next().value;
+    if (oldest !== undefined) toonixTmdbCache.delete(oldest);
+  }
+  return out;
+}
+
 app.get('/details/:id', async (req, res) => {
   try {
     const d = await rtdb();
@@ -3143,6 +3194,11 @@ app.get('/details/:id', async (req, res) => {
     if (!item) return res.status(404).json({ error: 'Title not found' });
     if (c.hidden.includes(item.id)) return res.status(404).json({ error: 'Hidden' });
     const toonixItem = itemIsToonix(item);
+    const toonixMeta = toonixItem
+      ? await Toonix.pageDetails(
+          Toonix.parseToonixId(item.id) || Toonix.parseToonixPage(item.page) || {}
+        )
+      : null;
     const embedUrl = toonixItem
       ? ''
       : itemIsAnime(item)
@@ -3188,9 +3244,29 @@ app.get('/details/:id', async (req, res) => {
       } catch {}
     }
     let details = extractTitleDetails(html, item);
+    if (toonixMeta) {
+      details = {
+        ...details,
+        title: toonixMeta.title || details.title || item.title,
+        overview: toonixMeta.overview || details.overview,
+        poster: item.poster || toonixMeta.poster || details.poster,
+        backdrop:
+          toonixMeta.backdrop || details.backdrop || item.poster || details.poster,
+        year: toonixMeta.year || details.year,
+        genres:
+          toonixMeta.genres && toonixMeta.genres.length > 0
+            ? toonixMeta.genres
+            : details.genres,
+      };
+    }
     let tmdbError = '';
     try {
-      const tmdb = await fetchTmdbDetails(item);
+      const tmdbTarget = item.tmdbId
+        ? item
+        : toonixItem
+        ? await toonixTmdbItem(item, toonixMeta)
+        : null;
+      const tmdb = tmdbTarget ? await fetchTmdbDetails(tmdbTarget) : null;
       if (tmdb) {
         const cast = (tmdb.credits?.cast || [])
           .slice(0, 12)

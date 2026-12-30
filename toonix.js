@@ -435,6 +435,64 @@ export async function resolveStream(target, { timeoutMs = 8000 } = {}) {
   return value;
 }
 
+// Title details from the public Toonix page (description, genres, images).
+export async function pageDetails(target) {
+  const slug = target?.slug;
+  if (!slug) return null;
+  const type = target.type === 'movie' ? 'movie' : 'show';
+  const key = `details:${type}:${slug}`;
+  const cached = cacheGet(key);
+  if (cached) return cached;
+  try {
+    const url =
+      type === 'movie'
+        ? `${TOONIX_BASE}/title/${encodeURIComponent(slug)}`
+        : `${TOONIX_BASE}/show/${encodeURIComponent(slug)}`;
+    const html = await fetchText(url, 7000);
+    const metaDesc =
+      html.match(/<meta[^>]*name="description"[^>]*content="([^"]*)"/i) ||
+      html.match(/<meta[^>]*content="([^"]*)"[^>]*name="description"/i);
+    let overview = metaDesc ? decodeHtml(metaDesc[1]) : '';
+    if (/^toonix is a clean, fast streaming platform/i.test(overview)) {
+      overview = '';
+    }
+    const para = html.match(/<p class="[^"]*max-w-2xl[^"]*"[^>]*>([\s\S]*?)<\/p>/i);
+    if (para) {
+      const text = decodeHtml(para[1].replace(/<[^>]+>/g, ''));
+      if (text.length >= 8) overview = text;
+    }
+    const genres = [];
+    const gre = /<span[^>]*class="[^"]*bg-white\/10[^"]*"[^>]*>([^<]+)<\/span>/gi;
+    let gm;
+    while ((gm = gre.exec(html)) !== null) {
+      const g = decodeHtml(gm[1]);
+      if (g && !genres.includes(g)) genres.push(g);
+    }
+    let title = '';
+    const h1 = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+    if (h1) title = decodeHtml(h1[1].replace(/<[^>]+>/g, ' '));
+    let year = '';
+    const h1Pos = html.indexOf('<h1');
+    if (h1Pos >= 0) {
+      const ym = html.slice(h1Pos, h1Pos + 600).match(/\b(19|20)\d{2}\b/);
+      if (ym) year = ym[0];
+    }
+    title = title.replace(/\s*\(\s*\d{4}\s*\)\s*$/, '').trim();
+    const imgs = [...html.matchAll(/(https:\/\/image\.tmdb\.org\/t\/p\/[^"'\s]+)/g)].map(
+      (m) => m[1]
+    );
+    const backdrop = imgs.find((u) => u.includes('/original/')) || '';
+    const poster = imgs.find((u) => !u.includes('/original/')) || '';
+    const value = { title, overview, genres, year, poster, backdrop };
+    if (value.overview || value.genres.length > 0 || value.poster) {
+      cacheSet(key, value, SHOW_TTL_MS);
+    }
+    return value;
+  } catch {
+    return null;
+  }
+}
+
 export function clearToonixCache() {
   cache.clear();
 }
