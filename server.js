@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import { load } from 'cheerio';
 import * as Room from './room_engine.js';
+import * as Toonix from './toonix.js';
 
 const ROOM_CONFIG = Room.roomConfig();
 
@@ -918,9 +919,238 @@ async function helloAnimeCatalogRows(c, isAdminUser) {
   return formatCatalogRows(map, c, isAdminUser);
 }
 
+// ---------------------------------------------------------------------------
+// Toonix (toonix.bond) anime and cartoon catalog / playback
+// ---------------------------------------------------------------------------
+
+function isLegacyAnimeRow(row) {
+  const source = String(row?.source || '').toLowerCase();
+  return source.includes('helloanime') || source.includes('blakite');
+}
+
+function itemIsToonix(item) {
+  return Toonix.itemIsToonix(item);
+}
+
+function mixToonixRows(rows) {
+  const shows = rows.filter((r) => r.kind === 'cartoon');
+  const movies = rows.filter((r) => r.kind !== 'cartoon');
+  const out = [];
+  const len = Math.max(shows.length, movies.length);
+  for (let i = 0; i < len; i++) {
+    if (i < shows.length) out.push(shows[i]);
+    if (i < movies.length) out.push(movies[i]);
+  }
+  return out;
+}
+
+async function toonixCatalogRows(c, isAdminUser) {
+  const rows = await Toonix.catalog();
+  if (!rows || rows.length === 0) return [];
+  const hidden = new Set(Array.isArray(c?.hidden) ? c.hidden : []);
+  const clean = rows
+    .filter((row) => isAdminUser || !hidden.has(row.id))
+    .map((row) => {
+      const out = {
+        id: row.id,
+        title: row.title,
+        kind: row.kind,
+        category: row.category,
+        poster: row.poster || '',
+        source: row.source || Toonix.TOONIX_SOURCE,
+        page: row.page || '',
+      };
+      for (const key of [
+        'genres',
+        'region',
+        'language',
+        'year',
+        'releaseDate',
+        'popularity',
+        'rating',
+        'overview',
+        'tmdbId',
+        'mediaType',
+      ]) {
+        if (row[key] !== undefined && row[key] !== null && row[key] !== '') {
+          out[key] = row[key];
+        }
+      }
+      return out;
+    });
+  return mixToonixRows(clean);
+}
+
+async function resolveToonixItem(id) {
+  const parsed = Toonix.parseToonixId(id);
+  if (!parsed) return null;
+  const rows = await Toonix.catalog();
+  const found = rows.find((r) => r.id === String(id));
+  if (found) return found;
+  const isShow = parsed.type === 'show';
+  const slug = parsed.slug;
+  return {
+    id: String(id),
+    slug,
+    title: Toonix.titleFromSlug(slug),
+    kind: isShow ? 'cartoon' : 'movie',
+    category: 'cartoon',
+    poster: '',
+    source: Toonix.TOONIX_SOURCE,
+    page: `${Toonix.TOONIX_ORIGIN}${isShow ? '/show/' : '/title/'}${slug}`,
+    genres: [],
+    year: '',
+    releaseDate: '',
+    overview: '',
+    region: '',
+    language: '',
+    rating: 0,
+    popularity: 0,
+    mediaType: isShow ? 'tv' : 'movie',
+  };
+}
+
+function streamPlayerUrlFor(req, urls, item) {
+  const valid = (urls || [])
+    .map((u) => Toonix.normalizeToonixStreamUrl(u))
+    .filter(Boolean)
+    .slice(0, 6);
+  if (valid.length === 0) return '';
+  const base = (process.env.PUBLIC_BASE_URL || requestOrigin(req)).replace(/\/+$/, '');
+  if (!base) return '';
+  const params = new URLSearchParams({ urls: JSON.stringify(valid) });
+  if (item?.poster) params.set('poster', item.poster);
+  if (item?.title) params.set('title', item.title);
+  return `${base}/stream-player?${params.toString()}`;
+}
+
+async function buildToonixPlayInfo(req, item, requestedEpisode, requestedSeason) {
+  const base = Toonix.parseToonixId(item.id) || Toonix.parseToonixPage(item.page);
+  if (!base) return null;
+  const slug = base.slug;
+  const isMovie = base.type === 'movie';
+  const seasons = [];
+  const episodes = [];
+  const episodeInfo = {};
+  let target = null;
+  const requestedPage = Toonix.parseToonixPage(requestedEpisode || '');
+  if (isMovie) {
+    target = { type: 'movie', slug, season: 1, episode: 1 };
+  } else {
+    const info = await Toonix.showInfo(slug);
+    const wanted = Number(requestedSeason);
+    let activeSeason =
+      Number.isFinite(wanted) && wanted >= 0
+        ? wanted
+        : requestedPage && requestedPage.slug === slug
+        ? requestedPage.season
+        : info.seasons.find((s) => s.season >= 1)?.season ??
+          info.firstEpisode?.season ??
+          1;
+    if (
+      requestedPage &&
+      requestedPage.type === 'show' &&
+      requestedPage.slug === slug
+    ) {
+      activeSeason = requestedPage.season;
+      target = requestedPage;
+    }
+    let eps = [];
+    try {
+      eps = await Toonix.seasonEpisodes(slug, activeSeason);
+    } catch {}
+    const firstEp = info.firstEpisode;
+    if (eps.length === 0 && firstEp && firstEp.season === activeSeason) {
+      eps = [
+        {
+          season: activeSeason,
+          episode: firstEp.episode,
+          url: `${Toonix.TOONIX_ORIGIN}/show/${slug}/${activeSeason}/${firstEp.episode}`,
+          name: `Episode ${firstEp.episode}`,
+        },
+      ];
+    }
+    for (const ep of eps) {
+      episodes.push(ep.url);
+      episodeInfo[ep.url] = {
+        season: ep.season,
+        episode: ep.episode,
+        name: ep.name || `Episode ${ep.episode}`,
+      };
+    }
+    const seasonList =
+      info.seasons.length > 0
+        ? info.seasons
+        : [
+            {
+              season: activeSeason,
+              name: `Season ${activeSeason}`,
+              episodeCount: eps.length,
+            },
+          ];
+    for (const s of seasonList) {
+      seasons.push({
+        season: s.season,
+        name: s.name || `Season ${s.season}`,
+        episodeCount:
+          s.season === activeSeason && eps.length > 0
+            ? eps.length
+            : s.episodeCount || 0,
+      });
+    }
+    if (!target) {
+      target =
+        (eps.length > 0 && Toonix.parseToonixPage(episodes[0])) ||
+        {
+          type: 'show',
+          slug,
+          season: activeSeason,
+          episode: info.firstEpisode?.episode || 1,
+        };
+    }
+  }
+
+  let streams = [];
+  let embedUrl = '';
+  let pageUrl = '';
+  try {
+    const resolved = await Toonix.resolveStream(target);
+    streams = resolved.streams || [];
+    embedUrl = resolved.embedUrl || '';
+    pageUrl = resolved.pageUrl || '';
+  } catch {}
+  let page = '';
+  let frameUrl = '';
+  if (streams.length > 0) {
+    page = streams[0];
+    frameUrl = streamPlayerUrlFor(req, streams, item);
+  } else if (embedUrl) {
+    page = embedUrl;
+    frameUrl = frameUrlFor(req, embedUrl) || '';
+  }
+  return {
+    streams,
+    streamHeaders: {},
+    page,
+    frameUrl,
+    episodes,
+    seasons,
+    episodeInfo,
+    server: 'toonix',
+    sourcePage:
+      pageUrl ||
+      `${Toonix.TOONIX_ORIGIN}${
+        isMovie
+          ? `/watch/${slug}`
+          : `/show/${slug}/${target?.season || 1}/${target?.episode || 1}`
+      }`,
+  };
+}
+
 // Finds a title in RTDB. TMDB search results are not stored in RTDB anymore,
 // so ids like "tmdb:movie:603" are resolved from TMDB on demand.
 async function resolveTitleItem(id) {
+  if (Toonix.parseToonixId(id)) return resolveToonixItem(id);
   const ha = parseHelloAnimeId(id);
   if (ha) {
     const cache = await fetchHelloAnimeCatalog();
@@ -1600,6 +1830,7 @@ const EMBED_ALLOWED_HOSTS = new Set([
   'vaplayer.ru',
   'vidstuck.cc',
   'player.vidmario.net',
+  'toonix.bond',
   'blakiteapi.xyz',
   'www.youtube.com',
   'youtube.com',
@@ -1623,6 +1854,7 @@ const EMBED_CSP_SOURCES = [
   'https://vaplayer.ru',
   'https://vidstuck.cc',
   'https://player.vidmario.net',
+  'https://toonix.bond',
   'https://blakiteapi.xyz',
   'https://www.youtube.com',
   'https://www.youtube-nocookie.com',
@@ -1843,6 +2075,156 @@ app.get('/frame', (req, res) => {
       `default-src 'none'; frame-src ${EMBED_CSP_SOURCES}; child-src ${EMBED_CSP_SOURCES}; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`,
   });
   res.status(200).send(html);
+});
+
+function renderStreamPlayerPage(urls, poster, title) {
+  const safeUrls = JSON.stringify(urls).replace(/</g, '\\u003c');
+  const safePoster = escapeHtml(poster || '');
+  const safeTitle = escapeHtml(title || 'NetFix Player');
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>${safeTitle}</title>
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden}
+#v{position:fixed;inset:0;width:100%;height:100%;background:#000;object-fit:contain;display:block}
+#msg{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#fff;font:14px/1.4 system-ui,sans-serif;text-align:center;padding:16px;background:rgba(0,0,0,.78)}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+</head>
+<body>
+<video id="v" controls playsinline preload="metadata"${safePoster ? ` poster="${safePoster}"` : ''}></video>
+<div id="msg">Video could not load. Tap Retry.</div>
+<script>
+(function(){
+  var video = document.getElementById('v');
+  var msg = document.getElementById('msg');
+  var urls = ${safeUrls};
+  var index = 0;
+  var hls = null;
+  var switching = false;
+  var watchdog = null;
+  function clearWatchdog(){ if (watchdog) { clearTimeout(watchdog); watchdog = null; } }
+  function armWatchdog(){
+    clearWatchdog();
+    watchdog = setTimeout(function(){
+      if (video.readyState < 1) fail();
+    }, 14000);
+  }
+  function post(obj){
+    try {
+      if (window.ShelfBridge && window.ShelfBridge.onPlayerMessage) {
+        window.ShelfBridge.onPlayerMessage(JSON.stringify(obj));
+      }
+    } catch (_) {}
+  }
+  function clearHls(){ if (hls) { try { hls.destroy(); } catch (_) {} hls = null; } }
+  function fail(){
+    if (switching) return;
+    switching = true;
+    clearWatchdog();
+    setTimeout(function(){ switching = false; load(index + 1); }, 60);
+  }
+  function load(i){
+    clearHls();
+    clearWatchdog();
+    index = i;
+    if (index >= urls.length) {
+      msg.style.display = 'flex';
+      post({ event: 'error', message: 'Video could not load.' });
+      return;
+    }
+    msg.style.display = 'none';
+    armWatchdog();
+    var url = urls[index];
+    var isHls = /\.m3u8(\?|$)/i.test(url) ||
+      url.indexOf('/api/stream/s/') !== -1 ||
+      url.indexOf('.workers.dev/ep/') !== -1;
+    var Hls = window.Hls;
+    try {
+      if (isHls && Hls && Hls.isSupported()) {
+        hls = new Hls({ enableWorker: true, capLevelToPlayerSize: true });
+        hls.on(Hls.Events.ERROR, function(_, data){
+          if (data && data.fatal) fail();
+        });
+        hls.loadSource(url);
+        hls.attachMedia(video);
+        var p = video.play();
+        if (p && p.catch) p.catch(function(){});
+      } else {
+        video.src = url;
+        video.load();
+        var p2 = video.play();
+        if (p2 && p2.catch) p2.catch(function(){});
+      }
+    } catch (_) { fail(); }
+  }
+  video.addEventListener('error', function(){ fail(); });
+  video.addEventListener('loadedmetadata', function(){
+    clearWatchdog();
+    post({
+      event: 'playerEvent', sourceEvent: 'loadedmetadata',
+      playing: !video.paused && !video.ended,
+      position: video.currentTime || 0,
+      duration: isFinite(video.duration) ? video.duration : 0,
+      rate: (video.playbackRate && video.playbackRate > 0) ? video.playbackRate : 1,
+      hasVideo: true
+    });
+  });
+  video.addEventListener('canplay', clearWatchdog);
+  video.addEventListener('playing', clearWatchdog);
+  post({ event: 'frame-loaded' });
+  load(0);
+})();
+</script>
+</body>
+</html>`;
+}
+
+function normalizeToonixStreams(raw) {
+  let list = [];
+  try {
+    const parsed = JSON.parse(String(raw || '[]'));
+    if (Array.isArray(parsed)) list = parsed;
+  } catch {}
+  const out = [];
+  for (const value of list) {
+    const url = Toonix.normalizeToonixStreamUrl(value);
+    if (url && !out.includes(url)) out.push(url);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+app.get('/stream-player', (req, res) => {
+  const urls = normalizeToonixStreams(req.query.urls);
+  if (urls.length === 0) {
+    res
+      .status(400)
+      .type('html')
+      .send('<!doctype html><html><body style="background:#000;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">Invalid stream URL</body></html>');
+    return;
+  }
+  res.set({
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy':
+      "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: https://cdn.jsdelivr.net; style-src 'unsafe-inline'; media-src https: blob:; connect-src https: blob:; img-src https: data:; worker-src blob:; base-uri 'none'; form-action 'none'",
+  });
+  res
+    .status(200)
+    .send(
+      renderStreamPlayerPage(
+        urls,
+        String(req.query.poster || ''),
+        String(req.query.title || '')
+      )
+    );
 });
 
 app.get('/health', async (_, res) => {
@@ -2210,10 +2592,15 @@ app.get('/catalog', async (req, res) => {
       snap = await d.ref('titles').get();
     }
     let rows = formatCatalogRows(snap.exists() ? snap.val() : {}, c, !!u?.admin);
-    const animeRows = await helloAnimeCatalogRows(c, !!u?.admin);
-    if (animeRows.length > 0) {
-      rows = rows.filter((r) => String(r.category || '').toLowerCase() !== 'anime');
-      rows = [...rows, ...animeRows];
+    const toonixRows = await toonixCatalogRows(c, !!u?.admin);
+    if (toonixRows.length > 0) {
+      rows = rows.filter(
+        (r) =>
+          !isLegacyAnimeRow(r) &&
+          String(r.category || '').toLowerCase() !== 'anime' &&
+          String(r.source || '').toLowerCase() !== 'toonix.bond'
+      );
+      rows = [...rows, ...toonixRows];
     }
     res.json(rows);
   } catch (e) {
@@ -2316,9 +2703,14 @@ app.get('/recommendations', async (req, res) => {
 
     const snap = await d.ref('titles').get();
     let rows = formatCatalogRows(snap.exists() ? snap.val() : {}, c, !!u?.admin);
-    const animeRows = await helloAnimeCatalogRows(c, !!u?.admin);
+    const animeRows = await toonixCatalogRows(c, !!u?.admin);
     if (animeRows.length > 0) {
-      rows = rows.filter((r) => String(r.category || '').toLowerCase() !== 'anime');
+      rows = rows.filter(
+        (r) =>
+          !isLegacyAnimeRow(r) &&
+          String(r.category || '').toLowerCase() !== 'anime' &&
+          String(r.source || '').toLowerCase() !== 'toonix.bond'
+      );
     }
     const ranked = rows
       .map((row) => ({ row, score: interestScore(row, interests) }))
@@ -2334,7 +2726,7 @@ app.get('/recommendations', async (req, res) => {
             b.score - a.score ||
             (Number(b.row.rating) || 0) - (Number(a.row.rating) || 0)
         )
-        .slice(0, 18)
+        .slice(0, 60)
         .map((x) => x.row);
       for (const row of extra) {
         if (!ranked.some((r) => r.id === row.id)) ranked.push(row);
@@ -2370,6 +2762,8 @@ function searchScore(row, query) {
   return 0;
 }
 
+const searchCache = new Map();
+
 app.get('/search', async (req, res) => {
   try {
     const q = String(req.query.q || '').trim();
@@ -2377,6 +2771,9 @@ app.get('/search', async (req, res) => {
     const c = await cfg();
     const u = await currentUser(req);
     if (q.length < 2) return res.json([]);
+    const cacheKey = `${q.toLowerCase()}|${u?.admin ? 'a' : 'u'}`;
+    const hit = searchCache.get(cacheKey);
+    if (hit && hit.expires > Date.now()) return res.json(hit.value);
 
     const qTokens = normSearchText(q).split(' ').filter(Boolean);
     const snap = await d.ref('titles').get();
@@ -2412,10 +2809,15 @@ app.get('/search', async (req, res) => {
       if (item && item.id) mergedMap[item.id] = item;
     }
     let rows = formatCatalogRows(mergedMap, c, !!u?.admin);
-    rows = rows.filter((r) => String(r.category || '').toLowerCase() !== 'anime');
+    rows = rows.filter(
+      (r) =>
+        !isLegacyAnimeRow(r) &&
+        String(r.category || '').toLowerCase() !== 'anime' &&
+        String(r.source || '').toLowerCase() !== 'toonix.bond'
+    );
     try {
-      const animeRows = await helloAnimeCatalogRows(c, !!u?.admin);
-      for (const row of animeRows) {
+      const toonixRows = await toonixCatalogRows(c, !!u?.admin);
+      for (const row of toonixRows) {
         const hay = normSearchText(row.title);
         if (qTokens.length > 0 && qTokens.every((token) => hay.includes(token))) {
           rows.push(row);
@@ -2432,6 +2834,11 @@ app.get('/search', async (req, res) => {
         (Number(b.popularity) || 0) - (Number(a.popularity) || 0) ||
         String(a.title || '').localeCompare(String(b.title || ''))
     );
+    searchCache.set(cacheKey, { value: rows, expires: Date.now() + 2 * 60 * 1000 });
+    if (searchCache.size > 80) {
+      const oldest = searchCache.keys().next().value;
+      if (oldest !== undefined) searchCache.delete(oldest);
+    }
     res.json(rows);
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -2712,7 +3119,7 @@ async function fetchYouTubeTrailer(title, year) {
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125 Safari/537.36',
       Accept: 'text/html',
     },
-    signal: AbortSignal.timeout(12000),
+    signal: AbortSignal.timeout(5000),
   });
   if (!r.ok) throw Error('YouTube search HTTP ' + r.status);
   const html = await r.text();
@@ -2735,7 +3142,10 @@ app.get('/details/:id', async (req, res) => {
     const item = await resolveTitleItem(req.params.id);
     if (!item) return res.status(404).json({ error: 'Title not found' });
     if (c.hidden.includes(item.id)) return res.status(404).json({ error: 'Hidden' });
-    const embedUrl = itemIsAnime(item)
+    const toonixItem = itemIsToonix(item);
+    const embedUrl = toonixItem
+      ? ''
+      : itemIsAnime(item)
       ? helloAnimeEmbedForItem(item)
       : movieDeckUrlForItem(item, req.query.server);
     const cacheRef = d.ref('detailsCache/' + detailsCacheKey(item.id));
@@ -2753,7 +3163,7 @@ app.get('/details/:id', async (req, res) => {
           return res.json({
             ...cached.details,
             embedUrl,
-            frameUrl: itemIsAnime(item) ? '' : frameUrlFor(req, embedUrl),
+            frameUrl: toonixItem || itemIsAnime(item) ? '' : frameUrlFor(req, embedUrl),
             serverMeta: {
               tmdbKeyConfigured: !!process.env.TMDB_API_KEY,
               tmdbId: item.tmdbId || '',
@@ -2768,6 +3178,7 @@ app.get('/details/:id', async (req, res) => {
 
     let html = '';
     if (
+      !toonixItem &&
       item.page &&
       !isVidriftEmbedUrl(item.page) &&
       (await allowed(item.page, c.sources))
@@ -2837,7 +3248,7 @@ app.get('/details/:id', async (req, res) => {
       tmdbError = e.message || 'TMDB details failed';
     }
 
-    if (!Array.isArray(details.trailers) || details.trailers.length === 0) {
+    if (!toonixItem && (!Array.isArray(details.trailers) || details.trailers.length === 0)) {
       try {
         const trailer = await fetchYouTubeTrailer(
           details.title || item.title,
@@ -2862,7 +3273,7 @@ app.get('/details/:id', async (req, res) => {
     res.json({
       ...payload,
       embedUrl,
-      frameUrl: itemIsAnime(item) ? '' : frameUrlFor(req, embedUrl),
+      frameUrl: toonixItem || itemIsAnime(item) ? '' : frameUrlFor(req, embedUrl),
       serverMeta: {
         tmdbKeyConfigured: !!process.env.TMDB_API_KEY,
         tmdbId: item.tmdbId || '',
@@ -2972,6 +3383,28 @@ app.get('/platform/:key', async (req, res) => {
       seen.add(row.id);
       return true;
     });
+    const toonixAnime = await toonixCatalogRows(c, false);
+    if (toonixAnime.length > 0) {
+      const byTitle = new Map();
+      for (const row of toonixAnime) {
+        if (row.category !== 'anime') continue;
+        const key = normSearchText(row.title);
+        if (key && !byTitle.has(key)) byTitle.set(key, row);
+      }
+      for (let i = 0; i < unique.length; i++) {
+        const row = unique[i];
+        if (String(row.category || '').toLowerCase() !== 'anime') continue;
+        const match = byTitle.get(normSearchText(row.title));
+        if (!match) continue;
+        unique[i] = {
+          ...match,
+          poster: match.poster || row.poster,
+          overview: row.overview || match.overview || '',
+          popularity: Number(row.popularity) || 0,
+          rating: Number(row.rating) || 0,
+        };
+      }
+    }
     unique.sort(
       (a, b) => (Number(b.popularity) || 0) - (Number(a.popularity) || 0)
     );
@@ -3005,6 +3438,32 @@ app.get('/servers/:id', async (req, res) => {
     if (c.hidden.includes(item.id)) return res.status(404).json({ error: 'Hidden' });
     const season = Math.max(1, Number(req.query.season) || 1);
     const episode = Math.max(1, Number(req.query.episode) || 1);
+    if (itemIsToonix(item)) {
+      const tx = Toonix.parseToonixId(item.id) || Toonix.parseToonixPage(item.page);
+      const slug = tx?.slug || '';
+      const url =
+        tx?.type === 'movie'
+          ? `https://toonix.bond/watch/${encodeURIComponent(slug)}`
+          : `https://toonix.bond/show/${encodeURIComponent(slug)}/${season}/${episode}`;
+      return res.json({
+        id: item.id,
+        title: item.title,
+        anime: true,
+        defaultServer: 'toonix',
+        activeServer: 'toonix',
+        season,
+        episode,
+        servers: [
+          {
+            key: 'toonix',
+            host: 'Toonix',
+            url,
+            downloads: false,
+            reportsProgress: false,
+          },
+        ],
+      });
+    }
     if (itemIsAnime(item)) {
       const url = helloAnimeEmbedForItem(item, season, episode);
       const tmdbId = itemTmdbId(item);
@@ -3086,6 +3545,19 @@ app.get('/play/:id', async (req, res) => {
     const requestedSeason =
       seasonQuery === undefined || seasonQuery === '' ? NaN : Number(seasonQuery);
     const ad = c.ads.length ? c.ads[Math.floor(Math.random() * c.ads.length)] : '';
+
+    if (itemIsToonix(item)) {
+      const info = await buildToonixPlayInfo(
+        req,
+        item,
+        requestedEpisode,
+        requestedSeason
+      );
+      if (!info || (!info.frameUrl && !info.page && info.streams.length === 0)) {
+        return res.status(404).json({ error: 'No playable stream found' });
+      }
+      return res.json({ ...info, ad });
+    }
 
     // Anime plays from HelloAnime. Movies and series play from the MovieDeck
     // server list. Everything else is gone.
@@ -3338,6 +3810,32 @@ app.get('/download/:id', async (req, res) => {
     const seasonQuery = req.query.season;
     const requestedSeason =
       seasonQuery === undefined || seasonQuery === '' ? NaN : Number(seasonQuery);
+
+    if (itemIsToonix(item)) {
+      const info = await buildToonixPlayInfo(
+        req,
+        item,
+        requestedEpisode,
+        requestedSeason
+      );
+      const streams = info?.streams || [];
+      const url =
+        streams.find((u) => !/\/api\/stream\/s\//i.test(u)) || streams[0] || '';
+      if (!url) {
+        return res
+          .status(404)
+          .json({ error: 'No download source found for this title.' });
+      }
+      return res.json({
+        url,
+        kind: /\.m3u8(?:$|\?)/i.test(url) ? 'hls' : 'file',
+        headers: {
+          'User-Agent': Toonix.TOONIX_UA,
+          Referer: 'https://toonix.bond/',
+        },
+        page: info?.sourcePage || item.page || '',
+      });
+    }
 
     const embedBase = vidriftPageForItem(item);
     if (embedBase) {

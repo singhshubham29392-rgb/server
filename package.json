@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "vercel-build": "node --check server.js && node --check room_engine.js && node --check live.js",
+    "vercel-build": "node --check server.js && node --check room_engine.js && node --check live.js && node --check toonix.js",
     "test": "node --test test/*.test.js live.test.js"
   },
   "engines": {

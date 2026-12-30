@@ -6,14 +6,15 @@
 - Node.js API: Vercel serverless function in `api/index.js`
 - Email/password authentication: Firebase Authentication
 - Titles, configuration, favorites, and watch progress: Firebase Realtime Database (RTDB)
-- Playback: VidRift embed routes from `https://vidrift.net/` plus official YouTube
-  trailers from TMDB; the server does not use separate movie, series, anime, or
-  scraping source URLs
+- Playback: anime and cartoons play from `https://toonix.bond/` (catalog from
+  `/movies` and `/tv-shows`, direct streams from the signed hydrax / legacy HLS
+  endpoints via `/stream-player`); movies and series use the MovieDeck servers
+  (VidRift embeds etc.) plus official YouTube trailers from TMDB
 
 ## Embed frame
 
 The app's inline player loads `GET /frame?src=<embed-url>&start=<seconds>` from this
-server. It is a small HTTPS page hosted on the Vercel domain that frames only
+server, or `GET /stream-player?urls=<json-array>` for direct toonix streams. It is a small HTTPS page hosted on the Vercel domain that frames only
 allowlisted providers (VidRift, YouTube, Vimeo). Loading a real HTTPS page instead of
 a `data:`/`loadDataWithBaseURL` document gives the iframe a proper origin, referrer,
 and cookies, so YouTube trailers and VidRift movies actually play inside the app
