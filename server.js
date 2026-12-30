@@ -3153,6 +3153,7 @@ async function toonixTmdbItem(item, meta) {
   try {
     const json = await fetchTmdbSearch(title, mediaType, 1);
     const want = normSearchText(title);
+    const wantTokens = want.split(' ').filter(Boolean);
     let best = null;
     let bestScore = -1;
     for (const r of json?.results || []) {
@@ -3161,7 +3162,14 @@ async function toonixTmdbItem(item, meta) {
       let score = 0;
       if (name === want) score += 100;
       else if (name.startsWith(want) || want.startsWith(name)) score += 40;
-      else continue;
+      else {
+        // TMDB names often add words like "the movie" or change spacing.
+        const nameTokens = name.split(' ').filter(Boolean);
+        const common = nameTokens.filter((t) => wantTokens.includes(t)).length;
+        const ratio = common / Math.max(wantTokens.length, nameTokens.length, 1);
+        if (common < 3 || ratio < 0.6) continue;
+        score += Math.round(ratio * 70);
+      }
       const rYear =
         Number(String(r.release_date || r.first_air_date || '').slice(0, 4)) || 0;
       const iYear = Number(year) || 0;
