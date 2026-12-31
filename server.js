@@ -1,4 +1,5 @@
 import express from 'express';
+import { AsyncCache } from './async_cache.js';
 import { installLiveRoutes } from './live.js';
 import admin from 'firebase-admin';
 import crypto from 'node:crypto';
@@ -10,8 +11,8 @@ import * as Toonix from './toonix.js';
 const ROOM_CONFIG = Room.roomConfig();
 
 const app = express();
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ limit: '1mb', extended: true }));
 
 app.use((req, res, next) => {
   res.set('Access-Control-Allow-Origin', process.env.CORS_ORIGIN || '*');
@@ -121,6 +122,8 @@ function host(x) {
   }
 }
 
+const tmdbCache = new AsyncCache(300, 60000);
+
 async function fetchTmdb(path, params = {}) {
   const apiKey = process.env.TMDB_API_KEY;
   if (!apiKey) return null;
@@ -131,12 +134,14 @@ async function fetchTmdb(path, params = {}) {
       url.searchParams.set(key, String(value));
     }
   }
-  const r = await fetch(url, {
-    headers: { Accept: 'application/json' },
-    signal: AbortSignal.timeout(12000),
+  return tmdbCache.get(url.toString(), async () => {
+    const r = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!r.ok) throw Error('TMDB HTTP ' + r.status);
+    return r.json();
   });
-  if (!r.ok) throw Error('TMDB HTTP ' + r.status);
-  return r.json();
 }
 
 async function fetchTmdbSearch(query, mediaType, page = 1) {
@@ -1010,15 +1015,35 @@ async function resolveToonixItem(id) {
   };
 }
 
-function streamPlayerUrlFor(req, urls, item) {
+const STREAM_SIGN_SECRET =
+  process.env.STREAM_SIGN_SECRET ||
+  process.env.FIREBASE_WEB_API_KEY ||
+  crypto.randomBytes(24).toString('hex');
+
+function signStreamPayload(payload) {
+  return crypto
+    .createHmac('sha256', STREAM_SIGN_SECRET)
+    .update(payload)
+    .digest('base64url');
+}
+
+function streamPlayerUrlFor(req, urls, item, hosts = []) {
+  const safeHosts = Array.isArray(hosts)
+    ? hosts.filter((h) => typeof h === 'string' && h.startsWith('https://')).slice(0, 12)
+    : [];
   const valid = (urls || [])
-    .map((u) => Toonix.normalizeToonixStreamUrl(u))
+    .map((u) => Toonix.normalizeToonixStreamUrl(u, safeHosts))
     .filter(Boolean)
     .slice(0, 6);
   if (valid.length === 0) return '';
   const base = (process.env.PUBLIC_BASE_URL || requestOrigin(req)).replace(/\/+$/, '');
   if (!base) return '';
   const params = new URLSearchParams({ urls: JSON.stringify(valid) });
+  if (safeHosts.length > 0) {
+    const hostsJson = JSON.stringify(safeHosts);
+    params.set('hosts', hostsJson);
+    params.set('sig', signStreamPayload(`${JSON.stringify(valid)}|${hostsJson}`));
+  }
   if (item?.poster) params.set('poster', item.poster);
   if (item?.title) params.set('title', item.title);
   return `${base}/stream-player?${params.toString()}`;
@@ -1111,11 +1136,13 @@ async function buildToonixPlayInfo(req, item, requestedEpisode, requestedSeason)
   }
 
   let streams = [];
+  let hosts = [];
   let embedUrl = '';
   let pageUrl = '';
   try {
     const resolved = await Toonix.resolveStream(target);
     streams = resolved.streams || [];
+    hosts = Array.isArray(resolved.hosts) ? resolved.hosts : [];
     embedUrl = resolved.embedUrl || '';
     pageUrl = resolved.pageUrl || '';
   } catch {}
@@ -1123,7 +1150,7 @@ async function buildToonixPlayInfo(req, item, requestedEpisode, requestedSeason)
   let frameUrl = '';
   if (streams.length > 0) {
     page = streams[0];
-    frameUrl = streamPlayerUrlFor(req, streams, item);
+    frameUrl = streamPlayerUrlFor(req, streams, item, hosts);
   } else if (embedUrl) {
     page = embedUrl;
     frameUrl = frameUrlFor(req, embedUrl) || '';
@@ -1714,11 +1741,25 @@ async function syncCatalogBatch(batchSize = 20, reset = false) {
   return syncPromise;
 }
 
+const titlesCache = new AsyncCache(1, 2 * 60 * 1000);
+
+async function getTitlesMap() {
+  return titlesCache.get('all', async () => {
+    const d = await rtdb();
+    let snap = await d.ref('titles').get();
+    if (!snap.exists()) {
+      await refresh();
+      snap = await d.ref('titles').get();
+    }
+    return snap.exists() ? snap.val() : {};
+  });
+}
+
 async function currentUser(req) {
   const t = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   if (!t) return null;
   try {
-    return await admin.auth().verifyIdToken(t, true);
+    return await admin.auth().verifyIdToken(t, false);
   } catch {
     return null;
   }
@@ -2197,7 +2238,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hid
     clearWatchdog();
     watchdog = setTimeout(function(){
       if (video.readyState < 1) fail();
-    }, 14000);
+    }, 6500);
   }
   function post(obj){
     try {
@@ -2231,7 +2272,15 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hid
     var Hls = window.Hls;
     try {
       if (isHls && Hls && Hls.isSupported()) {
-        hls = new Hls({ enableWorker: true, capLevelToPlayerSize: true });
+        hls = new Hls({
+          enableWorker: true,
+          capLevelToPlayerSize: true,
+          lowLatencyMode: false,
+          maxBufferLength: 20,
+          maxMaxBufferLength: 40,
+          fragLoadingTimeOut: 8000,
+          manifestLoadingTimeOut: 8000
+        });
         hls.on(Hls.Events.ERROR, function(_, data){
           if (data && data.fatal) fail();
         });
@@ -2269,15 +2318,29 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hid
 </html>`;
 }
 
-function normalizeToonixStreams(raw) {
+function normalizeToonixStreams(raw, rawHosts, sig) {
   let list = [];
+  let trustedHosts = [];
   try {
     const parsed = JSON.parse(String(raw || '[]'));
     if (Array.isArray(parsed)) list = parsed;
   } catch {}
+  if (rawHosts && sig) {
+    try {
+      const expected = signStreamPayload(`${JSON.stringify(list)}|${String(rawHosts)}`);
+      const a = Buffer.from(expected);
+      const b = Buffer.from(String(sig));
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        const parsedHosts = JSON.parse(String(rawHosts));
+        if (Array.isArray(parsedHosts)) {
+          trustedHosts = parsedHosts.filter((h) => typeof h === 'string' && h.startsWith('https://'));
+        }
+      }
+    } catch {}
+  }
   const out = [];
   for (const value of list) {
-    const url = Toonix.normalizeToonixStreamUrl(value);
+    const url = Toonix.normalizeToonixStreamUrl(value, trustedHosts);
     if (url && !out.includes(url)) out.push(url);
     if (out.length >= 6) break;
   }
@@ -2285,7 +2348,7 @@ function normalizeToonixStreams(raw) {
 }
 
 app.get('/stream-player', (req, res) => {
-  const urls = normalizeToonixStreams(req.query.urls);
+  const urls = normalizeToonixStreams(req.query.urls, req.query.hosts, req.query.sig);
   if (urls.length === 0) {
     res
       .status(400)
@@ -2481,7 +2544,13 @@ app.post('/auth/forgot-password', async (req, res) => {
     }
     const key = process.env.FIREBASE_WEB_API_KEY;
     if (!key) return res.status(500).json({ error: 'Missing FIREBASE_WEB_API_KEY' });
+    const payload = { requestType: 'PASSWORD_RESET', email };
+    const continueUrl = String(process.env.PASSWORD_RESET_CONTINUE_URL || '').trim();
+    if (continueUrl.startsWith('https://')) {
+      payload.continueUrl = continueUrl;
+    }
     let r;
+    let body = {};
     try {
       r = await fetch(
         'https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=' +
@@ -2489,15 +2558,54 @@ app.post('/auth/forgot-password', async (req, res) => {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ requestType: 'PASSWORD_RESET', email }),
+          body: JSON.stringify(payload),
           signal: AbortSignal.timeout(12000),
         }
       );
+      body = await r.json().catch(() => ({}));
     } catch {
       return res.status(503).json({ error: 'Cannot reach email service. Try again.' });
     }
-    // Unknown emails are ignored so this response does not reveal accounts.
-    res.json({ ok: true, sent: r.ok });
+    if (!r.ok) {
+      const code = String(body?.error?.message || 'SEND_RESET_FAILED');
+      console.error('[forgot-password] Firebase sendOobCode error:', code);
+      // Do not reveal whether an email exists.
+      if (code === 'EMAIL_NOT_FOUND') {
+        return res.json({ ok: true, sent: true });
+      }
+      if (code.includes('TOO_MANY_ATTEMPTS') || code.includes('EXCEED_LIMIT')) {
+        return res.status(429).json({
+          ok: false,
+          sent: false,
+          error: 'Too many reset requests. Please wait and try again.',
+        });
+      }
+      if (code.includes('INVALID_EMAIL')) {
+        return res.status(400).json({
+          ok: false,
+          sent: false,
+          error: 'Please enter a valid email address.',
+        });
+      }
+      if (
+        code.includes('API_KEY') ||
+        code.includes('OPERATION_NOT_ALLOWED') ||
+        code.includes('UNAUTHORIZED_DOMAIN') ||
+        code.includes('INVALID_CONTINUE_URI')
+      ) {
+        return res.status(500).json({
+          ok: false,
+          sent: false,
+          error: 'Password reset service is misconfigured on server.',
+        });
+      }
+      return res.status(502).json({
+        ok: false,
+        sent: false,
+        error: 'Could not send reset email right now. Please try again.',
+      });
+    }
+    res.json({ ok: true, sent: true });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -2679,15 +2787,10 @@ app.get('/catalog/sync', async (req, res) => {
 
 app.get('/catalog', async (req, res) => {
   try {
-    const d = await rtdb();
     const c = await cfg();
     const u = await currentUser(req);
-    let snap = await d.ref('titles').get();
-    if (!snap.exists()) {
-      await refresh();
-      snap = await d.ref('titles').get();
-    }
-    let rows = formatCatalogRows(snap.exists() ? snap.val() : {}, c, !!u?.admin);
+    const titlesMap = await getTitlesMap();
+    let rows = formatCatalogRows(titlesMap, c, !!u?.admin);
     const toonixRows = await toonixCatalogRows(c, !!u?.admin);
     if (toonixRows.length > 0) {
       rows = rows.filter(
@@ -2697,6 +2800,9 @@ app.get('/catalog', async (req, res) => {
           String(r.source || '').toLowerCase() !== 'toonix.bond'
       );
       rows = [...rows, ...toonixRows];
+    }
+    if (!u?.admin) {
+      res.set('Cache-Control', 'public, max-age=30, s-maxage=120, stale-while-revalidate=300');
     }
     res.json(rows);
   } catch (e) {
@@ -2797,8 +2903,8 @@ app.get('/recommendations', async (req, res) => {
     }
     if (interests.length === 0) return res.json([]);
 
-    const snap = await d.ref('titles').get();
-    let rows = formatCatalogRows(snap.exists() ? snap.val() : {}, c, !!u?.admin);
+    const titlesMap = await getTitlesMap();
+    let rows = formatCatalogRows(titlesMap, c, !!u?.admin);
     const animeRows = await toonixCatalogRows(c, !!u?.admin);
     if (animeRows.length > 0) {
       rows = rows.filter(
@@ -2872,8 +2978,7 @@ app.get('/search', async (req, res) => {
     if (hit && hit.expires > Date.now()) return res.json(hit.value);
 
     const qTokens = normSearchText(q).split(' ').filter(Boolean);
-    const snap = await d.ref('titles').get();
-    const storedMap = snap.exists() ? snap.val() : {};
+    const storedMap = await getTitlesMap();
     const localMatches = Object.values(storedMap).filter((x) => {
       if (!x) return false;
       const hay = normSearchText(x.title);
@@ -2882,11 +2987,10 @@ app.get('/search', async (req, res) => {
 
     const liveMatches = [];
     try {
-      const requests = [];
-      for (let page = 1; page <= 3; page++) {
-        requests.push(fetchTmdbSearch(q, 'movie', page));
-        requests.push(fetchTmdbSearch(q, 'tv', page));
-      }
+      const requests = [
+        fetchTmdbSearch(q, 'movie', 1),
+        fetchTmdbSearch(q, 'tv', 1),
+      ];
       // One failed TMDB call must not drop the other results.
       const pages = await Promise.allSettled(requests);
       for (let i = 0; i < pages.length; i++) {

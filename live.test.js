@@ -11,7 +11,7 @@ test("live routes validate fixed upstream data and report failures", async () =>
     json: async () => url.includes("famelack") ? [{ name: "Channel", sources: { streams: ["https://example.org/live.m3u8"] } }] : { streams: [{ streams: [{ name: "Match", iframe: "https://example.org/embed" }] }] },
   });
   const app = express();
-  installLiveRoutes(app);
+  installLiveRoutes(app, { channelsTtlMs: 0, matchesTtlMs: 0 });
   const server = app.listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
   const base = "http://127.0.0.1:" + server.address().port;

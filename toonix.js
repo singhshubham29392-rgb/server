@@ -5,9 +5,9 @@
 const TOONIX_BASE = 'https://toonix.bond';
 const TOONIX_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
-const CATALOG_TTL_MS = 15 * 60 * 1000;
-const SHOW_TTL_MS = 10 * 60 * 1000;
-const STREAM_TTL_MS = 45 * 1000;
+const CATALOG_TTL_MS = 30 * 60 * 1000;
+const SHOW_TTL_MS = 15 * 60 * 1000;
+const STREAM_TTL_MS = 2 * 60 * 1000;
 
 export const TOONIX_SOURCE = 'toonix.bond';
 export const TOONIX_ORIGIN = TOONIX_BASE;
@@ -50,7 +50,7 @@ function escapeRegExp(value) {
   return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-async function fetchText(url, timeoutMs = 8000, attempt = 0) {
+async function fetchText(url, timeoutMs = 5000, attempt = 0) {
   try {
     const r = await fetch(url, {
       headers: {
@@ -64,8 +64,8 @@ async function fetchText(url, timeoutMs = 8000, attempt = 0) {
     if (!r.ok) throw Error('Toonix HTTP ' + r.status);
     return r.text();
   } catch (e) {
-    if (attempt < 1) {
-      await new Promise((res) => setTimeout(res, 350));
+    if (attempt < 1 && !String(e?.message || '').includes('HTTP 4')) {
+      await new Promise((res) => setTimeout(res, 200));
       return fetchText(url, timeoutMs, attempt + 1);
     }
     throw e;
@@ -144,8 +144,8 @@ export async function catalog() {
   catalogPending = (async () => {
     try {
       const [moviesHtml, showsHtml] = await Promise.all([
-        fetchText(`${TOONIX_BASE}/movies`, 9000).catch(() => ''),
-        fetchText(`${TOONIX_BASE}/tv-shows`, 9000).catch(() => ''),
+        fetchText(`${TOONIX_BASE}/movies`, 6000).catch(() => ''),
+        fetchText(`${TOONIX_BASE}/tv-shows`, 6000).catch(() => ''),
       ]);
       const byId = new Map();
       for (const row of [
@@ -324,7 +324,7 @@ export async function seasonEpisodes(slug, season) {
 }
 
 // Resolves one watch page to direct streams (hydrax) plus the embed fallback.
-export async function resolveStream(target, { timeoutMs = 8000 } = {}) {
+export async function resolveStream(target, { timeoutMs = 5000 } = {}) {
   if (!target || !target.slug) {
     return { streams: [], qualities: [], embedUrl: '', pageUrl: '' };
   }

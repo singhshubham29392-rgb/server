@@ -1,3 +1,5 @@
+import { AsyncCache } from "./async_cache.js";
+
 const FAMELACK_BASE = "https://raw.githubusercontent.com/famelack/famelack-data/main/tv";
 const FAMELACK_BASES = [
   FAMELACK_BASE,
@@ -380,11 +382,17 @@ async function loadMatches() {
 
 export function installLiveRoutes(app, options = {}) {
   const getRtdb = typeof options.rtdb === "function" ? options.rtdb : null;
+  const channelsTtlMs = typeof options.channelsTtlMs === "number" ? options.channelsTtlMs : 2 * 60 * 1000;
+  const matchesTtlMs = typeof options.matchesTtlMs === "number" ? options.matchesTtlMs : 30 * 1000;
+  const channelsCache = new AsyncCache(1, channelsTtlMs);
+  const matchesCache = new AsyncCache(1, matchesTtlMs);
   // Live TV Channels (Famelack public dataset, direct HLS streams)
   app.get("/live/channels", async (_req, res) => {
     try {
-      const channels = await loadChannels();
-      res.set("Cache-Control", "public, max-age=60");
+      const channels = channelsTtlMs > 0
+        ? await channelsCache.get("all", () => loadChannels())
+        : await loadChannels();
+      res.set("Cache-Control", "public, max-age=60, s-maxage=120, stale-while-revalidate=300");
       return res.json(channels);
     } catch (_) {
       return res.status(502).json({ error: "Channels unavailable" });
@@ -394,8 +402,10 @@ export function installLiveRoutes(app, options = {}) {
   // Live Matches (ESPN live scoreboards + playable sports streams)
   app.get("/live/matches", async (_req, res) => {
     try {
-      const result = await loadMatches();
-      res.set("Cache-Control", "public, max-age=30");
+      const result = matchesTtlMs > 0
+        ? await matchesCache.get("all", () => loadMatches())
+        : await loadMatches();
+      res.set("Cache-Control", "public, max-age=30, s-maxage=60, stale-while-revalidate=120");
       if (result.passthrough) return res.json(result.passthrough);
       return res.json(result.matches);
     } catch (_) {
