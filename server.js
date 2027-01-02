@@ -1027,7 +1027,7 @@ function signStreamPayload(payload) {
     .digest('base64url');
 }
 
-function streamPlayerUrlFor(req, urls, item, hosts = []) {
+function streamPlayerUrlFor(req, urls, item, hosts = [], embedUrl = '', qualities = []) {
   const safeHosts = Array.isArray(hosts)
     ? hosts.filter((h) => typeof h === 'string' && h.startsWith('https://')).slice(0, 12)
     : [];
@@ -1035,14 +1035,38 @@ function streamPlayerUrlFor(req, urls, item, hosts = []) {
     .map((u) => Toonix.normalizeToonixStreamUrl(u, safeHosts))
     .filter(Boolean)
     .slice(0, 6);
-  if (valid.length === 0) return '';
+  const safeEmbed =
+    typeof embedUrl === 'string' && /^https:\/\/toonix\.bond\/api\/embed\//i.test(embedUrl)
+      ? embedUrl
+      : '';
+  if (valid.length === 0 && !safeEmbed) return '';
   const base = (process.env.PUBLIC_BASE_URL || requestOrigin(req)).replace(/\/+$/, '');
   if (!base) return '';
-  const params = new URLSearchParams({ urls: JSON.stringify(valid) });
+  const labelMap = new Map();
+  if (Array.isArray(qualities)) {
+    for (const q of qualities) {
+      if (q && typeof q.src === 'string' && q.label) {
+        labelMap.set(q.src, String(q.label).slice(0, 24));
+      }
+    }
+  }
+  const labels = valid.map((u, idx) => labelMap.get(u) || `Server ${idx + 1}`);
+  const params = new URLSearchParams({
+    urls: JSON.stringify(valid),
+    labels: JSON.stringify(labels),
+  });
+  const sigParts = [JSON.stringify(valid)];
   if (safeHosts.length > 0) {
     const hostsJson = JSON.stringify(safeHosts);
     params.set('hosts', hostsJson);
-    params.set('sig', signStreamPayload(`${JSON.stringify(valid)}|${hostsJson}`));
+    sigParts.push(hostsJson);
+  }
+  if (safeEmbed) {
+    params.set('embed', safeEmbed);
+    sigParts.push(safeEmbed);
+  }
+  if (safeHosts.length > 0 || safeEmbed) {
+    params.set('sig', signStreamPayload(sigParts.join('|')));
   }
   if (item?.poster) params.set('poster', item.poster);
   if (item?.title) params.set('title', item.title);
@@ -1136,12 +1160,14 @@ async function buildToonixPlayInfo(req, item, requestedEpisode, requestedSeason)
   }
 
   let streams = [];
+  let qualities = [];
   let hosts = [];
   let embedUrl = '';
   let pageUrl = '';
   try {
     const resolved = await Toonix.resolveStream(target);
     streams = resolved.streams || [];
+    qualities = Array.isArray(resolved.qualities) ? resolved.qualities : [];
     hosts = Array.isArray(resolved.hosts) ? resolved.hosts : [];
     embedUrl = resolved.embedUrl || '';
     pageUrl = resolved.pageUrl || '';
@@ -1150,7 +1176,7 @@ async function buildToonixPlayInfo(req, item, requestedEpisode, requestedSeason)
   let frameUrl = '';
   if (streams.length > 0) {
     page = streams[0];
-    frameUrl = streamPlayerUrlFor(req, streams, item, hosts);
+    frameUrl = streamPlayerUrlFor(req, streams, item, hosts, embedUrl, qualities);
   } else if (embedUrl) {
     page = embedUrl;
     frameUrl = frameUrlFor(req, embedUrl) || '';
@@ -1957,6 +1983,7 @@ const EMBED_ALLOWED_HOSTS = new Set([
   'vidstuck.cc',
   'player.vidmario.net',
   'toonix.bond',
+  'player.abyssplayer.com',
   'blakiteapi.xyz',
   'www.youtube.com',
   'youtube.com',
@@ -1981,6 +2008,7 @@ const EMBED_CSP_SOURCES = [
   'https://vidstuck.cc',
   'https://player.vidmario.net',
   'https://toonix.bond',
+  'https://player.abyssplayer.com',
   'https://blakiteapi.xyz',
   'https://www.youtube.com',
   'https://www.youtube-nocookie.com',
@@ -2203,8 +2231,10 @@ app.get('/frame', (req, res) => {
   res.status(200).send(html);
 });
 
-function renderStreamPlayerPage(urls, poster, title) {
+function renderStreamPlayerPage(urls, poster, title, labels = [], embedUrl = '') {
   const safeUrls = JSON.stringify(urls).replace(/</g, '\\u003c');
+  const safeLabels = JSON.stringify(labels).replace(/</g, '\\u003c');
+  const safeEmbed = JSON.stringify(embedUrl || '').replace(/</g, '\\u003c');
   const safePoster = escapeHtml(poster || '');
   const safeTitle = escapeHtml(title || 'NetFix Player');
   return `<!doctype html>
@@ -2215,30 +2245,50 @@ function renderStreamPlayerPage(urls, poster, title) {
 <meta name="referrer" content="no-referrer">
 <title>${safeTitle}</title>
 <style>
-html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden}
-#v{position:fixed;inset:0;width:100%;height:100%;background:#000;object-fit:contain;display:block}
-#msg{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#fff;font:14px/1.4 system-ui,sans-serif;text-align:center;padding:16px;background:rgba(0,0,0,.78)}
+html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;font-family:system-ui,-apple-system,sans-serif}
+#v,#emb{position:fixed;inset:0;width:100%;height:100%;border:0;background:#000;display:block}
+#v{object-fit:contain}
+#emb{display:none;z-index:2}
+#bar{position:fixed;top:10px;right:10px;z-index:5;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;max-width:calc(100vw - 20px);opacity:0;pointer-events:none;transition:opacity .2s}
+#bar.show{opacity:1;pointer-events:auto}
+.chip{background:rgba(15,18,26,.78);color:#fff;border:1px solid rgba(255,255,255,.22);border-radius:999px;padding:5px 10px;font-size:11.5px;font-weight:700;cursor:pointer;backdrop-filter:blur(6px)}
+.chip.active{background:#E50914;border-color:#E50914}
+#msg{position:fixed;inset:0;z-index:6;display:none;flex-direction:column;gap:12px;align-items:center;justify-content:center;color:#fff;font-size:14px;text-align:center;padding:18px;background:rgba(0,0,0,.84)}
+#msg button{background:#E50914;color:#fff;border:0;border-radius:999px;padding:9px 18px;font-weight:700;font-size:13px;cursor:pointer}
 </style>
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js" onerror="var s=document.createElement('script');s.src='https://unpkg.com/hls.js@1.5.17/dist/hls.min.js';document.head.appendChild(s);"></script>
 </head>
 <body>
-<video id="v" controls playsinline preload="metadata"${safePoster ? ` poster="${safePoster}"` : ''}></video>
-<div id="msg">Video could not load. Tap Retry.</div>
+<video id="v" controls playsinline webkit-playsinline preload="auto"${safePoster ? ` poster="${safePoster}"` : ''}></video>
+<iframe id="emb" allowfullscreen allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="strict-origin"></iframe>
+<div id="bar"></div>
+<div id="msg"><div id="msgText">Video could not load. Tap Retry.</div><button id="retryBtn">Retry</button></div>
 <script>
 (function(){
   var video = document.getElementById('v');
+  var emb = document.getElementById('emb');
+  var bar = document.getElementById('bar');
   var msg = document.getElementById('msg');
+  var msgText = document.getElementById('msgText');
+  var retryBtn = document.getElementById('retryBtn');
   var urls = ${safeUrls};
+  var labels = ${safeLabels};
+  var embedUrl = ${safeEmbed};
   var index = 0;
+  var usingEmbed = false;
   var hls = null;
   var switching = false;
   var watchdog = null;
+  var hideBarTimer = null;
+  var lastTimeSent = 0;
+  var activeUrl = '';
+
   function clearWatchdog(){ if (watchdog) { clearTimeout(watchdog); watchdog = null; } }
-  function armWatchdog(){
+  function armWatchdog(ms){
     clearWatchdog();
     watchdog = setTimeout(function(){
-      if (video.readyState < 1) fail();
-    }, 6500);
+      if (!usingEmbed && video.readyState < 2) fail();
+    }, ms || 15000);
   }
   function post(obj){
     try {
@@ -2247,96 +2297,221 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hid
       }
     } catch (_) {}
   }
+  function emitState(ev){
+    var dur = isFinite(video.duration) ? video.duration : 0;
+    var pos = video.currentTime || 0;
+    post({
+      event: 'playerEvent',
+      sourceEvent: ev,
+      playing: !video.paused && !video.ended,
+      position: pos,
+      duration: dur,
+      rate: (video.playbackRate && video.playbackRate > 0) ? video.playbackRate : 1,
+      hasVideo: dur > 0 || video.readyState >= 1
+    });
+  }
+  function showBar(){
+    if (urls.length + (embedUrl ? 1 : 0) <= 1) return;
+    bar.classList.add('show');
+    if (hideBarTimer) clearTimeout(hideBarTimer);
+    hideBarTimer = setTimeout(function(){
+      if (!video.paused && !usingEmbed) bar.classList.remove('show');
+    }, 4500);
+  }
+  function renderBar(){
+    bar.innerHTML = '';
+    if (urls.length + (embedUrl ? 1 : 0) <= 1) return;
+    urls.forEach(function(_, i){
+      var b = document.createElement('button');
+      b.className = 'chip' + (!usingEmbed && i === index ? ' active' : '');
+      b.textContent = labels[i] || ('S' + (i + 1));
+      b.onclick = function(){ load(i); showBar(); };
+      bar.appendChild(b);
+    });
+    if (embedUrl) {
+      var eBtn = document.createElement('button');
+      eBtn.className = 'chip' + (usingEmbed ? ' active' : '');
+      eBtn.textContent = 'Embed';
+      eBtn.onclick = function(){ loadEmbed(); showBar(); };
+      bar.appendChild(eBtn);
+    }
+  }
   function clearHls(){ if (hls) { try { hls.destroy(); } catch (_) {} hls = null; } }
+  function tryPlay(){
+    var p = video.play();
+    if (p && p.catch) p.catch(function(){});
+  }
+  function loadEmbed(){
+    if (!embedUrl) return false;
+    clearHls();
+    clearWatchdog();
+    switching = false;
+    usingEmbed = true;
+    activeUrl = embedUrl;
+    msg.style.display = 'none';
+    try { video.pause(); video.removeAttribute('src'); video.load(); } catch (_) {}
+    video.style.display = 'none';
+    emb.style.display = 'block';
+    emb.src = embedUrl;
+    renderBar();
+    post({ event: 'frame-loaded' });
+    post({ event: 'playing' });
+    return true;
+  }
   function fail(){
-    if (switching) return;
+    if (switching || usingEmbed) return;
     switching = true;
     clearWatchdog();
-    setTimeout(function(){ switching = false; load(index + 1); }, 60);
+    setTimeout(function(){
+      switching = false;
+      if (index + 1 < urls.length) load(index + 1);
+      else if (embedUrl) loadEmbed();
+      else {
+        msgText.textContent = 'Video could not load. Tap Retry.';
+        msg.style.display = 'flex';
+        showBar();
+        post({ event: 'error', message: 'Video could not load.' });
+      }
+    }, 80);
+  }
+  function isHlsUrl(url){
+    return /\.m3u8(\?|$)/i.test(url) ||
+      url.indexOf('/api/stream/s/') !== -1 ||
+      url.indexOf('.workers.dev/ep/') !== -1;
   }
   function load(i){
     clearHls();
     clearWatchdog();
+    usingEmbed = false;
+    emb.style.display = 'none';
+    emb.src = 'about:blank';
+    video.style.display = 'block';
     index = i;
     if (index >= urls.length) {
+      if (embedUrl) { loadEmbed(); return; }
+      msgText.textContent = 'Video could not load. Tap Retry.';
       msg.style.display = 'flex';
+      showBar();
       post({ event: 'error', message: 'Video could not load.' });
       return;
     }
     msg.style.display = 'none';
-    armWatchdog();
+    renderBar();
+    showBar();
     var url = urls[index];
-    var isHls = /\.m3u8(\?|$)/i.test(url) ||
-      url.indexOf('/api/stream/s/') !== -1 ||
-      url.indexOf('.workers.dev/ep/') !== -1;
+    activeUrl = url;
+    armWatchdog(15000);
     var Hls = window.Hls;
     try {
-      if (isHls && Hls && Hls.isSupported()) {
+      if (isHlsUrl(url) && Hls && Hls.isSupported()) {
         hls = new Hls({
           enableWorker: true,
           capLevelToPlayerSize: true,
           lowLatencyMode: false,
           maxBufferLength: 20,
           maxMaxBufferLength: 40,
-          fragLoadingTimeOut: 8000,
-          manifestLoadingTimeOut: 8000
+          fragLoadingTimeOut: 12000,
+          manifestLoadingTimeOut: 12000
+        });
+        hls.on(Hls.Events.MANIFEST_PARSED, function(){
+          clearWatchdog();
+          tryPlay();
         });
         hls.on(Hls.Events.ERROR, function(_, data){
-          if (data && data.fatal) fail();
+          if (data && data.fatal) {
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              try { hls.recoverMediaError(); return; } catch (_) {}
+            }
+            fail();
+          }
         });
         hls.loadSource(url);
         hls.attachMedia(video);
-        var p = video.play();
-        if (p && p.catch) p.catch(function(){});
       } else {
         video.src = url;
         video.load();
-        var p2 = video.play();
-        if (p2 && p2.catch) p2.catch(function(){});
+        tryPlay();
       }
     } catch (_) { fail(); }
   }
-  video.addEventListener('error', function(){ fail(); });
+  retryBtn.onclick = function(){ load(0); };
+  document.addEventListener('pointerdown', showBar, { passive: true });
+  video.addEventListener('error', function(){
+    if (!usingEmbed && activeUrl) fail();
+  });
+  video.addEventListener('progress', function(){
+    if (video.buffered && video.buffered.length > 0 && video.readyState < 2) {
+      armWatchdog(12000);
+    }
+  });
   video.addEventListener('loadedmetadata', function(){
     clearWatchdog();
-    post({
-      event: 'playerEvent', sourceEvent: 'loadedmetadata',
-      playing: !video.paused && !video.ended,
-      position: video.currentTime || 0,
-      duration: isFinite(video.duration) ? video.duration : 0,
-      rate: (video.playbackRate && video.playbackRate > 0) ? video.playbackRate : 1,
-      hasVideo: true
-    });
+    emitState('loadedmetadata');
   });
-  video.addEventListener('canplay', clearWatchdog);
-  video.addEventListener('playing', clearWatchdog);
+  video.addEventListener('canplay', function(){
+    clearWatchdog();
+    tryPlay();
+    emitState('canplay');
+  });
+  video.addEventListener('playing', function(){
+    clearWatchdog();
+    emitState('playing');
+    post({ event: 'playing' });
+    showBar();
+  });
+  video.addEventListener('pause', function(){
+    emitState('pause');
+    showBar();
+  });
+  video.addEventListener('seeked', function(){ emitState('seeked'); });
+  video.addEventListener('ended', function(){ emitState('ended'); });
+  video.addEventListener('timeupdate', function(){
+    var now = Date.now();
+    if (now - lastTimeSent < 1000) return;
+    lastTimeSent = now;
+    emitState('timeupdate');
+  });
   post({ event: 'frame-loaded' });
-  load(0);
+  if (urls.length > 0) load(0);
+  else if (embedUrl) loadEmbed();
 })();
 </script>
 </body>
 </html>`;
 }
 
-function normalizeToonixStreams(raw, rawHosts, sig) {
+function normalizeToonixStreams(raw, rawHosts, sig, rawEmbed = '') {
   let list = [];
   let trustedHosts = [];
+  let verifiedEmbed = '';
   try {
     const parsed = JSON.parse(String(raw || '[]'));
     if (Array.isArray(parsed)) list = parsed;
   } catch {}
-  if (rawHosts && sig) {
+  const sigParts = [JSON.stringify(list)];
+  if (rawHosts) sigParts.push(String(rawHosts));
+  if (rawEmbed) sigParts.push(String(rawEmbed));
+  let sigOk = false;
+  if (sig && (rawHosts || rawEmbed)) {
     try {
-      const expected = signStreamPayload(`${JSON.stringify(list)}|${String(rawHosts)}`);
+      const expected = signStreamPayload(sigParts.join('|'));
       const a = Buffer.from(expected);
       const b = Buffer.from(String(sig));
-      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      sigOk = a.length === b.length && crypto.timingSafeEqual(a, b);
+    } catch {}
+  }
+  if (sigOk) {
+    if (rawHosts) {
+      try {
         const parsedHosts = JSON.parse(String(rawHosts));
         if (Array.isArray(parsedHosts)) {
           trustedHosts = parsedHosts.filter((h) => typeof h === 'string' && h.startsWith('https://'));
         }
-      }
-    } catch {}
+      } catch {}
+    }
+    if (rawEmbed && /^https:\/\/toonix\.bond\/api\/embed\//i.test(String(rawEmbed))) {
+      verifiedEmbed = String(rawEmbed);
+    }
   }
   const out = [];
   for (const value of list) {
@@ -2344,25 +2519,35 @@ function normalizeToonixStreams(raw, rawHosts, sig) {
     if (url && !out.includes(url)) out.push(url);
     if (out.length >= 6) break;
   }
-  return out;
+  return { urls: out, embedUrl: verifiedEmbed };
 }
 
 app.get('/stream-player', (req, res) => {
-  const urls = normalizeToonixStreams(req.query.urls, req.query.hosts, req.query.sig);
-  if (urls.length === 0) {
+  const { urls, embedUrl } = normalizeToonixStreams(
+    req.query.urls,
+    req.query.hosts,
+    req.query.sig,
+    req.query.embed
+  );
+  if (urls.length === 0 && !embedUrl) {
     res
       .status(400)
       .type('html')
       .send('<!doctype html><html><body style="background:#000;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">Invalid stream URL</body></html>');
     return;
   }
+  let labels = [];
+  try {
+    const parsedLabels = JSON.parse(String(req.query.labels || '[]'));
+    if (Array.isArray(parsedLabels)) labels = parsedLabels.map((l) => String(l || '').slice(0, 24));
+  } catch {}
   res.set({
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-store',
     'Referrer-Policy': 'no-referrer',
     'X-Content-Type-Options': 'nosniff',
     'Content-Security-Policy':
-      "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: https://cdn.jsdelivr.net; style-src 'unsafe-inline'; media-src https: blob:; connect-src https: blob:; img-src https: data:; worker-src blob:; base-uri 'none'; form-action 'none'",
+      "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: https://cdn.jsdelivr.net https://unpkg.com; style-src 'unsafe-inline'; media-src https: blob:; connect-src https: blob:; img-src https: data:; worker-src blob:; frame-src https://toonix.bond https://player.abyssplayer.com; child-src https://toonix.bond https://player.abyssplayer.com; base-uri 'none'; form-action 'none'",
   });
   res
     .status(200)
@@ -2370,7 +2555,9 @@ app.get('/stream-player', (req, res) => {
       renderStreamPlayerPage(
         urls,
         String(req.query.poster || ''),
-        String(req.query.title || '')
+        String(req.query.title || ''),
+        labels,
+        embedUrl
       )
     );
 });
