@@ -37,12 +37,6 @@ const DEFAULT = {
 // accepts TMDB ids. Playback order matches https://moviedeck.xyz/script.js.
 const MOVIEDECK_SERVERS = [
   {
-    key: 'vidgold',
-    host: 'VidGold',
-    movie: (id) => `https://player.vidgold.net/embed/movie/${id}`,
-    tv: (id, s, e) => `https://player.vidgold.net/embed/tv/${id}/${s}/${e}`,
-  },
-  {
     key: 'vidfast',
     host: 'VidFast',
     reportsProgress: true,
@@ -55,6 +49,13 @@ const MOVIEDECK_SERVERS = [
     reportsProgress: true,
     movie: (id) => `https://vidlink.pro/movie/${id}?autoplay=true&primaryColor=ffffff`,
     tv: (id, s, e) => `https://vidlink.pro/tv/${id}/${s}/${e}?autoplay=true&primaryColor=ffffff`,
+  },
+  {
+    key: 'vidrift',
+    host: 'VidRift',
+    downloads: true,
+    movie: (id) => `https://embed.vidrift.net/embed/movie/${id}?download=1`,
+    tv: (id, s, e) => `https://embed.vidrift.net/embed/tv/${id}/${s}/${e}?download=1`,
   },
   {
     key: 'xpass',
@@ -81,13 +82,6 @@ const MOVIEDECK_SERVERS = [
     tv: (id, s, e) => `https://primesrc.me/embed/tv?tmdb=${id}&season=${s}&episode=${e}`,
   },
   {
-    key: 'vidrift',
-    host: 'VidRift',
-    downloads: true,
-    movie: (id) => `https://embed.vidrift.net/embed/movie/${id}?download=1`,
-    tv: (id, s, e) => `https://embed.vidrift.net/embed/tv/${id}/${s}/${e}?download=1`,
-  },
-  {
     key: 'vidapi',
     host: 'VidAPI',
     movie: (id) => `https://vaplayer.ru/embed/movie/${id}`,
@@ -104,6 +98,12 @@ const MOVIEDECK_SERVERS = [
     host: 'VidMario',
     movie: (id) => `https://player.vidmario.net/embed/movie/${id}`,
     tv: (id, s, e) => `https://player.vidmario.net/embed/tv/${id}/${s}/${e}`,
+  },
+  {
+    key: 'vidgold',
+    host: 'VidGold',
+    movie: (id) => `https://player.vidgold.net/embed/movie/${id}`,
+    tv: (id, s, e) => `https://player.vidgold.net/embed/tv/${id}/${s}/${e}`,
   },
 ];
 const DEFAULT_MOVIEDECK_SERVER = MOVIEDECK_SERVERS[0].key;
