@@ -2260,7 +2260,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hid
 </head>
 <body>
 <video id="v" controls playsinline webkit-playsinline preload="auto"${safePoster ? ` poster="${safePoster}"` : ''}></video>
-<iframe id="emb" allowfullscreen allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="strict-origin"></iframe>
+<iframe id="emb" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="strict-origin"></iframe>
 <div id="bar"></div>
 <div id="msg"><div id="msgText">Video could not load. Tap Retry.</div><button id="retryBtn">Retry</button></div>
 <script>
@@ -2375,7 +2375,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hid
     }, 80);
   }
   function isHlsUrl(url){
-    return /\.m3u8(\?|$)/i.test(url) ||
+    return /\\.m3u8(\\?|$)/i.test(url) ||
       url.indexOf('/api/stream/s/') !== -1 ||
       url.indexOf('.workers.dev/ep/') !== -1;
   }
@@ -2561,6 +2561,8 @@ app.get('/stream-player', (req, res) => {
       )
     );
 });
+
+app.get('/favicon.ico', (_req, res) => res.status(204).end());
 
 app.get('/health', async (_, res) => {
   try {
