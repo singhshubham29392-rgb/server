@@ -323,7 +323,10 @@ export async function seasonEpisodes(slug, season) {
   return list;
 }
 
+const streamPending = new Map();
+
 // Resolves one watch page to direct streams (hydrax) plus the embed fallback.
+// Uses single-flight deduplication so 100s of concurrent viewers share 1 fetch.
 export async function resolveStream(target, { timeoutMs = 5000 } = {}) {
   if (!target || !target.slug) {
     return { streams: [], qualities: [], embedUrl: '', pageUrl: '' };
@@ -337,6 +340,16 @@ export async function resolveStream(target, { timeoutMs = 5000 } = {}) {
   const key = `stream:${pageUrl}`;
   const cached = cacheGet(key);
   if (cached) return cached;
+  if (streamPending.has(key)) return streamPending.get(key);
+
+  const task = resolveStreamUncached(pageUrl, key, timeoutMs).finally(() => {
+    streamPending.delete(key);
+  });
+  streamPending.set(key, task);
+  return task;
+}
+
+async function resolveStreamUncached(pageUrl, key, timeoutMs) {
 
   const html = cleanFlight(await fetchText(pageUrl, timeoutMs));
   const hyd = html.match(/"src":"(\/api\/hydrax\/[^"]+)"/);

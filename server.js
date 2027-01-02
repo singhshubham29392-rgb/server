@@ -302,21 +302,25 @@ async function publicHttps(value) {
   }
 }
 
+const cfgCache = new AsyncCache(1, 60 * 1000);
+
 async function cfg() {
-  const d = await rtdb();
-  const s = await d.ref('settings/main').get();
-  const val = s.exists() ? s.val() : {};
-  const cleanSources = dedupeSources(val.sources);
-  return {
-    ...DEFAULT,
-    ...val,
-    sources: cleanSources,
-    ads: Array.isArray(val.ads) ? val.ads : [],
-    order: Array.isArray(val.order) ? val.order : DEFAULT.order,
-    priority: Array.isArray(val.priority) ? val.priority : [],
-    hidden: Array.isArray(val.hidden) ? val.hidden : [],
-    kinds: val.kinds && typeof val.kinds === 'object' ? val.kinds : {},
-  };
+  return cfgCache.get('main', async () => {
+    const d = await rtdb();
+    const s = await d.ref('settings/main').get();
+    const val = s.exists() ? s.val() : {};
+    const cleanSources = dedupeSources(val.sources);
+    return {
+      ...DEFAULT,
+      ...val,
+      sources: cleanSources,
+      ads: Array.isArray(val.ads) ? val.ads : [],
+      order: Array.isArray(val.order) ? val.order : DEFAULT.order,
+      priority: Array.isArray(val.priority) ? val.priority : [],
+      hidden: Array.isArray(val.hidden) ? val.hidden : [],
+      kinds: val.kinds && typeof val.kinds === 'object' ? val.kinds : {},
+    };
+  });
 }
 
 function allowedWithSources(url, sources) {
@@ -2991,7 +2995,7 @@ app.get('/catalog', async (req, res) => {
       rows = [...rows, ...toonixRows];
     }
     if (!u?.admin) {
-      res.set('Cache-Control', 'public, max-age=30, s-maxage=120, stale-while-revalidate=300');
+      res.set('Cache-Control', 'public, max-age=60, s-maxage=180, stale-while-revalidate=300');
     }
     res.json(rows);
   } catch (e) {
@@ -3123,6 +3127,9 @@ app.get('/recommendations', async (req, res) => {
         if (!ranked.some((r) => r.id === row.id)) ranked.push(row);
       }
     }
+    if (!u?.admin && req.query.interests) {
+      res.set('Cache-Control', 'public, max-age=30, s-maxage=120, stale-while-revalidate=300');
+    }
     res.json(ranked);
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -3228,6 +3235,9 @@ app.get('/search', async (req, res) => {
     if (searchCache.size > 80) {
       const oldest = searchCache.keys().next().value;
       if (oldest !== undefined) searchCache.delete(oldest);
+    }
+    if (!u?.admin) {
+      res.set('Cache-Control', 'public, max-age=60, s-maxage=180, stale-while-revalidate=300');
     }
     res.json(rows);
   } catch (e) {
@@ -3884,6 +3894,11 @@ app.get('/platform/:key', async (req, res) => {
       value: payload,
       expires: Date.now() + 10 * 60 * 1000,
     });
+    if (platformCache.size > 120) {
+      const oldest = platformCache.keys().next().value;
+      if (oldest !== undefined) platformCache.delete(oldest);
+    }
+    res.set('Cache-Control', 'public, max-age=120, s-maxage=600, stale-while-revalidate=900');
     res.json(payload);
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -3951,6 +3966,7 @@ app.get('/servers/:id', async (req, res) => {
       reportsProgress: !!s.reportsProgress,
     }));
     const active = getMovieDeckServer(String(req.query.server || DEFAULT_MOVIEDECK_SERVER));
+    res.set('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=600');
     res.json({
       id: item.id,
       title: item.title,
@@ -4000,6 +4016,7 @@ app.get('/play/:id', async (req, res) => {
       if (!info || (!info.frameUrl && !info.page && info.streams.length === 0)) {
         return res.status(404).json({ error: 'No playable stream found' });
       }
+      res.set('Cache-Control', 'public, max-age=15, s-maxage=30, stale-while-revalidate=60');
       return res.json({ ...info, ad, server: 'toonix' });
     }
 
@@ -4015,6 +4032,7 @@ app.get('/play/:id', async (req, res) => {
     if (!movieDeckInfo) {
       return res.status(404).json({ error: 'No playable source found' });
     }
+    res.set('Cache-Control', 'public, max-age=30, s-maxage=120, stale-while-revalidate=300');
     return res.json({ ...movieDeckInfo, ad });
   } catch (e) {
     res.status(502).json({ error: e.message });
@@ -4305,6 +4323,7 @@ app.get('/actor/:name', async (req, res) => {
       .sort((a, b) => (Number(b.popularity) || 0) - (Number(a.popularity) || 0))
       .slice(0, 40)
       .map((c) => tmdbRowFromItem(c, c.media_type));
+    res.set('Cache-Control', 'public, max-age=300, s-maxage=900, stale-while-revalidate=1800');
     res.json(rows);
   } catch {
     res.json([]);
