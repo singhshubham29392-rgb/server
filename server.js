@@ -2249,9 +2249,9 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hid
 #v,#emb{position:fixed;inset:0;width:100%;height:100%;border:0;background:#000;display:block}
 #v{object-fit:contain}
 #emb{display:none;z-index:2}
-#bar{position:fixed;top:10px;right:10px;z-index:5;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;max-width:calc(100vw - 20px);opacity:0;pointer-events:none;transition:opacity .2s}
-#bar.show{opacity:1;pointer-events:auto}
-.chip{background:rgba(15,18,26,.78);color:#fff;border:1px solid rgba(255,255,255,.22);border-radius:999px;padding:5px 10px;font-size:11.5px;font-weight:700;cursor:pointer;backdrop-filter:blur(6px)}
+#bar{position:fixed;top:10px;right:10px;z-index:5;display:none;gap:6px;flex-wrap:wrap;justify-content:flex-end;max-width:calc(100vw - 20px)}
+#bar.show{display:flex}
+.chip{background:rgba(15,18,26,.85);color:#fff;border:1px solid rgba(255,255,255,.22);border-radius:999px;padding:5px 10px;font-size:11.5px;font-weight:700;cursor:pointer}
 .chip.active{background:#E50914;border-color:#E50914}
 #msg{position:fixed;inset:0;z-index:6;display:none;flex-direction:column;gap:12px;align-items:center;justify-content:center;color:#fff;font-size:14px;text-align:center;padding:18px;background:rgba(0,0,0,.84)}
 #msg button{background:#E50914;color:#fff;border:0;border-radius:999px;padding:9px 18px;font-weight:700;font-size:13px;cursor:pointer}
@@ -2259,7 +2259,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hid
 <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js" onerror="var s=document.createElement('script');s.src='https://unpkg.com/hls.js@1.5.17/dist/hls.min.js';document.head.appendChild(s);"></script>
 </head>
 <body>
-<video id="v" controls playsinline webkit-playsinline preload="auto"${safePoster ? ` poster="${safePoster}"` : ''}></video>
+<video id="v" controls playsinline webkit-playsinline preload="metadata"${safePoster ? ` poster="${safePoster}"` : ''}></video>
 <iframe id="emb" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="strict-origin"></iframe>
 <div id="bar"></div>
 <div id="msg"><div id="msgText">Video could not load. Tap Retry.</div><button id="retryBtn">Retry</button></div>
@@ -2408,8 +2408,8 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hid
           enableWorker: true,
           capLevelToPlayerSize: true,
           lowLatencyMode: false,
-          maxBufferLength: 20,
-          maxMaxBufferLength: 40,
+          maxBufferLength: 15,
+          maxMaxBufferLength: 30,
           fragLoadingTimeOut: 12000,
           manifestLoadingTimeOut: 12000
         });
